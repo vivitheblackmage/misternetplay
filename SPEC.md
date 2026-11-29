@@ -91,7 +91,8 @@ mistern och servern".
   files of the kit, flat and under names GitHub keeps as they are (`Bubble
   Bobble (US, Ver 5.1) [netplay].mra` as `Bubble.Bobble.US.Ver.5.1.netplay.mra`),
   `netplay_db.json.zip`, the four servers, `server-manifest.json` and
-  `server-manifest.json.sig`, and the two zips.
+  `server-manifest.json.sig`, the zip with everything and `md5sums.txt`;
+  nothing else (the kit zip is the zip's `SD card` folder again).
 - **The database** is MiSTer Downloader's (its `docs/custom-databases.md`):
   `db_id` `misternetplay` (never changed), the commit's time as `timestamp`,
   every kit file but `md5sums.txt` and the drop-in with its path on the SD

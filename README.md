@@ -1,4 +1,4 @@
-# NES, SNES, Game Boy, GBA, Neo Geo, arcade and PC (ao486) netplay for MiSTer
+# NES, SNES, Game Boy, GBA, Neo Geo, arcade and PC (ao486) netplay, and a Satellaview town, for MiSTer
 
 Play NES, Super NES, Game Boy link-cable games, Neo Geo (AES) and Bubble Bobble (arcade)
 together on two [MiSTer FPGA](https://github.com/MiSTer-devel/Wiki_MiSTer/wiki) boards over the
@@ -17,6 +17,12 @@ Nukem 3D, Warcraft II, Command & Conquer, Blood ...) see each other as on a
 LAN. Each MiSTer runs its own PC, and only the network frames cross. A menu
 on the PC's hard disk loads the network drivers and starts the games with the
 right settings.
+
+With a BS-X game in the SNES core, the server also broadcasts a whole
+**Satellaview town**: news, articles, scanned magazines, polls, a radio, TV
+channels, programs to download, high scores, and a boss fight and a PvP arena
+that everyone in town plays together. See
+[The Satellaview town](#the-satellaview-town-snes).
 
 It comes in these parts:
 

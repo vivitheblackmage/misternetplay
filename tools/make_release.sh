@@ -148,11 +148,13 @@ chmod +x "$out/MiSTer_online" "$out"/server/netplay-server-linux-* "$out/server/
 write_source "$out/SOURCE.txt"
 cp RELEASE_NOTES.md "$out/"
 tools/make_bundle.sh "$out" >/dev/null       # mister-netplay-<version>.zip: everything ready in one file
-# what the GitHub release gets: the updates' files and the two zips
+# what the GitHub release gets, nothing more: the updates' files, the zip
+# with everything, and (below) md5sums.txt
 python3 -I tools/make_update_assets.py --kit "$out/netplay-kit.zip" --server "$out/server" --version "$ver" --repo "$repo" \
 	--timestamp "$(git log -1 --format=%ct)" --key "$signkey" --out "$out/github" >/dev/null || fail "the update files (tools/make_update_assets.py)"
-cp "$out/netplay-kit.zip" "$out/mister-netplay-$ver.zip" "$out/github/"
+cp "$out/mister-netplay-$ver.zip" "$out/github/"
 (cd "$out" && find . -type f ! -name md5sums.txt | sort | xargs -d '\n' md5sum > md5sums.txt)
+cp "$out/md5sums.txt" "$out/github/"
 
 # Nothing private may be in a release (names, addresses, paths, e-mail)
 if [ -x tools/check_private.sh ]; then
