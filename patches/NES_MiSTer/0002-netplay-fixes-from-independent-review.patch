@@ -1,7 +1,7 @@
-From ca00e38b2215b3fd3b5788e2bf2160f5616949b7 Mon Sep 17 00:00:00 2001
+From 377a5bededf778d67b41ce07dbecd23bf574323c Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
-Date: Fri, 30 Oct 2026 19:42:03 +0000
-Subject: [PATCH 2/2] netplay: fixes from independent review
+Date: Sat, 31 Oct 2026 19:43:08 +0100
+Subject: [PATCH 2/5] netplay: fixes from independent review
 
 - CTRL needs a magic word and is cleared at power-on before MAGIC, so a
   stray DDR word can never hold a plain NES game in reset

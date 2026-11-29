@@ -1,0 +1,26 @@
+From 8e5311d26f310b7588f0f58ca59adad350fec532 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 19:11:06 +0100
+Subject: [PATCH 071/106] BS-X: the broadcast's fetch carries the player's name
+ (the town's {online})
+---
+ support/snes/bsx_net.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index d1ae450..ff7013d 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -297,7 +297,8 @@ void BsxNet::run()
+ 		next_poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
+ 		uint32_t have = version();
+ 		std::string body;
+-		int code = get(path_key + "&v=" + std::to_string(have), &body);
++		// with the player's name: the town's {online} (ROADMAP 6G G3)
++		int code = get(path_key + (name.empty() ? "" : "&name=" + http_url_enc(name)) + "&v=" + std::to_string(have), &body);
+ 		uint32_t v = 0;
+ 		BsxFiles fresh;
+ 		if (code == 200 && bsx_parse(body, &v, &fresh))
+-- 
+2.43.0
+

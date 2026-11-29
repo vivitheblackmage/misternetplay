@@ -1,10 +1,10 @@
 From aae6b871d2d603eb500bf59b477b85f128daf08b Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Wed, 18 Nov 2026 17:32:28 +0100
-Subject: [PATCH 51/52] netplay: ao486 rooms of up to eight through the server
- (the server as the switch): the switch answer, the room's names, the host
- keeps its room, a join alone looks again; T3e-u with three players and a core
- reload
+Subject: [PATCH 051/106] netplay: ao486 rooms of up to eight through the
+ server (the server as the switch): the switch answer, the room's names, the
+ host keeps its room, a join alone looks again; T3e-u with three players and a
+ core reload
 ---
  support/netplay/netplay.cpp          | 46 +++++++++++++++++++++-
  support/netplay/test/Makefile        |  4 +-

@@ -1,8 +1,8 @@
 From 9421f93feb92a54abb48587c0674ca0c75629fa8 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sat, 14 Nov 2026 21:05:46 +0100
-Subject: [PATCH 45/46] netplay: Neo Geo recordings can be replayed (the reader
- refused the system); the core's per-frame diagnostics (DBG) to
+Subject: [PATCH 045/106] netplay: Neo Geo recordings can be replayed (the
+ reader refused the system); the core's per-frame diagnostics (DBG) to
  netplay/neogeo-dbg-<mode>.txt
 ---
  support/netplay/netplay.cpp | 35 ++++++++++++++++++++++++++++++++++-

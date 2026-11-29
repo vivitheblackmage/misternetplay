@@ -1,7 +1,7 @@
 From 1842d9b501066f0c0749d74d7202f846b115431e Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 10 Nov 2026 18:11:19 +0100
-Subject: [PATCH 28/42] netplay: the GBA Wireless Adapter emulated on the HPS
+Subject: [PATCH 028/106] netplay: the GBA Wireless Adapter emulated on the HPS
  (rfu.cpp, ported from gpSP), T3w engine test
 ---
  support/netplay/rfu.cpp           | 509 ++++++++++++++++++++++++++++++

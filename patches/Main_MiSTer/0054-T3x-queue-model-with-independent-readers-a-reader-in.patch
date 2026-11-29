@@ -1,0 +1,90 @@
+From cc4ba55eb98ad6bd49ac826a0a09715b1e93dedc Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 11:26:49 +0100
+Subject: [PATCH 054/106] T3x: queue model with independent readers, a reader
+ in the BIOS's order
+---
+ support/netplay/test/test_bsx_feed.cpp | 40 ++++++++++++++++++++++----
+ 1 file changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_feed.cpp b/support/netplay/test/test_bsx_feed.cpp
+index f6aa44a..5d9cb3a 100644
+--- a/support/netplay/test/test_bsx_feed.cpp
++++ b/support/netplay/test/test_bsx_feed.cpp
+@@ -1,7 +1,7 @@
+ // T3x: Main's Satellaview feed (support/snes/bsx_feed.cpp) against a model of
+ // the core's queues (rtl/chip/BSX/BSX_BS.vhd) and a reader that reads them the
+-// way the BS-X BIOS does: per 60 Hz frame at most 20 frames, the status byte
+-// ($218B) and then the 22 data bytes ($218C).
++// way the BS-X BIOS does: per 60 Hz frame at most 20 frames, all the status
++// bytes ($218B) and then all the data ($218C); also frame by frame.
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -41,8 +41,6 @@ struct CoreQueue {
+ 	uint8_t read_status() {                                                  // $218B
+ 		if (wr == st) return 0;
+ 		uint8_t s = mem[st & 127][0];
+-		uint8_t d = st - dt;
+-		if (d != 0 && d <= 128) { dt = st; dt_byte = 0; }
+ 		st++;
+ 		return s;
+ 	}
+@@ -91,7 +89,22 @@ struct Reader {
+ 		cur.insert(cur.end(), d.begin(), d.end());
+ 		if (s & 0x80) { packets.push_back(cur); in_packet = false; }
+ 	}
+-	void vblank(CoreQueue &q, int max = 20) { for (int i = 0; i < max && q.count() > 0; i++) frame(q); }
++	// bios_order: as the BS-X BIOS (rom 0x430B): count, all statuses, then all data
++	bool bios_order = false;
++	void vblank(CoreQueue &q, int max = 20) {
++		if (!bios_order) { for (int i = 0; i < max && q.count() > 0; i++) frame(q); return; }
++		int n = q.count() < max ? q.count() : max;
++		std::vector<uint8_t> st(n), d(n * 22);
++		for (int i = 0; i < n; i++) st[i] = q.read_status();
++		for (int i = 0; i < n * 22; i++) d[i] = q.read_data();
++		for (int i = 0; i < n; i++) {
++			uint8_t s = st[i];
++			if (s & 0x10) { if (in_packet) bad_flags++; cur.clear(); in_packet = true; }
++			else if (!in_packet) { bad_flags++; continue; }
++			cur.insert(cur.end(), d.begin() + i * 22, d.begin() + (i + 1) * 22);
++			if (s & 0x80) { packets.push_back(cur); in_packet = false; }
++		}
++	}
+ };
+ 
+ struct Bench {
+@@ -157,6 +170,22 @@ static void test_sequence_and_wrap()
+ 	CHECK(b.gap_violations == 0, "sequence: %llu gap violations", (unsigned long long)b.gap_violations);
+ }
+ 
++static void test_bios_order()
++{
++	files.clear();
++	add_file(0x122, 0, 330, 14);
++	add_file(0x122, 1, 5000, 15);
++	Bench b;
++	b.r[0].bios_order = true;
++	b.q[0].set_channel(0x122);
++	b.run_ms(3000);
++	auto &p = b.r[0].packets;
++	CHECK(p.size() >= 4, "bios order: %zu packets", p.size());
++	for (size_t i = 0; i < p.size(); i++)
++		CHECK(p[i] == padded(0x122, (int)(i % 2)), "bios order: packet %zu is not file %zu", i, i % 2);
++	CHECK(b.r[0].bad_flags == 0, "bios order: %d bad flags", b.r[0].bad_flags);
++}
++
+ static void test_slow_reader_never_overruns()
+ {
+ 	files.clear();
+@@ -263,6 +292,7 @@ int main()
+ {
+ 	test_one_file_repeats();
+ 	test_sequence_and_wrap();
++	test_bios_order();
+ 	test_slow_reader_never_overruns();
+ 	test_channel_switch();
+ 	test_stale_generation_dropped();
+-- 
+2.43.0
+

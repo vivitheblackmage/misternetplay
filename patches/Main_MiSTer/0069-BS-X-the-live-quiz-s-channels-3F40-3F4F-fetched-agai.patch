@@ -1,0 +1,190 @@
+From 49105b99fbb9d6c433af7cd7f7d1ce0348828eee Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 18:43:38 +0100
+Subject: [PATCH 069/106] BS-X: the live quiz's channels $3F40-$3F4F fetched
+ again every 250 ms while read, with the player's name
+---
+ support/netplay/test/test_bsx_net.cpp | 22 ++++++++++-
+ support/snes/bsx_net.cpp              | 56 ++++++++++++++++++++++++++-
+ support/snes/bsx_net.h                | 13 ++++++-
+ 3 files changed, 88 insertions(+), 3 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index c45223a..7e4bb11 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -205,7 +205,7 @@ static void test_fast()
+ 		close(ls);
+ 		return;
+ 	}
+-	std::atomic<int> ch_asks{0}, missing_asks{0};
++	std::atomic<int> ch_asks{0}, missing_asks{0}, live_asks{0};
+ 	std::string vote_line;
+ 	std::mutex vote_mtx;
+ 	std::atomic<uint32_t> version{5};
+@@ -232,6 +232,14 @@ static void test_fast()
+ 				vote_line = line;
+ 				b = "ok\n";
+ 			}
++			else if (line.find("GET /bsx/ch?") == 0 && line.find("lci=16192&") != std::string::npos)
++			{
++				live_asks++;
++				char st[16];
++				snprintf(st, sizeof(st), "LIVE%d", live_asks.load());
++				b = body(1, {{bsx_file_key(0x3F40, 0), st}});
++				if (line.find("name=Alex%20B ") == std::string::npos) b.clear(), code = 400;
++			}
+ 			else if (line.find("GET /bsx/ch?") == 0)
+ 			{
+ 				ch_asks++;
+@@ -272,6 +280,18 @@ static void test_fast()
+ 		version = 6;
+ 		check(wait_for([&] { return net.version() == 6; }, 3000) && !net.file(0x3000, 0, got), "fast: a new broadcast forgets the channels");
+ 		printf("[bsx_net] fast: %d channel requests\n", ch_asks.load());
++		// the live channel: fetched again while it is read, with the name; not after
++		std::vector<uint8_t> lv;
++		check(!net.file(0x3F40, 0, lv), "live: nothing at first");
++		check(wait_for([&] { return net.live_fetched() >= 1; }, 3000), "live: fetched");
++		for (int i = 0; i < 6; i++) { net.file(0x3F40, 0, lv); std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
++		check(net.live_fetched() >= 2 && net.file(0x3F40, 0, lv) && std::string(lv.begin(), lv.end()).find("LIVE") == 0, "live: fetched again while read");
++		unsigned n = net.live_fetched();
++		std::this_thread::sleep_for(std::chrono::milliseconds(3600));
++		unsigned n2 = net.live_fetched();
++		std::this_thread::sleep_for(std::chrono::milliseconds(700));
++		check(net.live_fetched() == n2 && n2 >= n, "live: not fetched when nobody reads it");
++		printf("[bsx_net] live: %u fetches\n", net.live_fetched());
+ 		// a poll's answer: POST /bsx/vote with the channel and the name; others not sent
+ 		net.vote(0x3000);
+ 		net.vote(0x2012);
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 87090a0..d1ae450 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -66,6 +66,8 @@ const size_t BsxNet::FAST_HELD;
+ const unsigned BsxNet::FAST_RETRY_MS;
+ const uint16_t BsxNet::VOTE_FIRST, BsxNet::VOTE_LAST;
+ const size_t BsxNet::VOTES_QUEUED;
++const uint16_t BsxNet::LIVE_FIRST, BsxNet::LIVE_LAST;
++const unsigned BsxNet::LIVE_MS, BsxNet::LIVE_IDLE_MS;
+ 
+ BsxNet::BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms, const std::string &name)
+ 	: host(host), path_key("/bsx?key=" + http_url_enc(key.empty() ? "-" : key)),
+@@ -98,6 +100,24 @@ unsigned BsxNet::answers()
+ 
+ bool BsxNet::file(uint16_t lci, int n, std::vector<uint8_t> &out)
+ {
++	if (live(lci))
++	{
++		bool wake;
++		{
++			std::lock_guard<std::mutex> g(mtx);
++			wake = live_lci != lci;
++			live_lci = lci;
++			live_asked = std::chrono::steady_clock::now();
++			auto it = live_data.find(lci);
++			if (n == 0 && it != live_data.end())
++			{
++				out = it->second;
++				return true;
++			}
++		}
++		if (wake) cv.notify_all();
++		return false;
++	}
+ 	std::lock_guard<std::mutex> g(mtx);
+ 	auto it = files.find(bsx_file_key(lci, n));
+ 	if (it != files.end())
+@@ -142,6 +162,12 @@ void BsxNet::vote(uint16_t ch)
+ 	cv.notify_all();
+ }
+ 
++unsigned BsxNet::live_fetched()
++{
++	std::lock_guard<std::mutex> g(mtx);
++	return n_live;
++}
++
+ unsigned BsxNet::voted()
+ {
+ 	std::lock_guard<std::mutex> g(mtx);
+@@ -198,6 +224,7 @@ void BsxNet::run()
+ {
+ 	int last = 0;   // the last outcome logged: 200/304 ok, else the failure
+ 	auto next_poll = std::chrono::steady_clock::now();
++	auto next_live = next_poll;
+ 	while (!stopping())
+ 	{
+ 		// the fast channels a program asked for, before anything else
+@@ -234,10 +261,37 @@ void BsxNet::run()
+ 			}
+ 			else printf("BS-X: the server did not take the answer on channel %04X (%d)\n", ch, code);
+ 		}
++		// the live quiz's channel, again and again while it is read
++		auto now = std::chrono::steady_clock::now();
++		uint16_t lci = 0;
++		{
++			std::lock_guard<std::mutex> g(mtx);
++			if (live_lci && now - live_asked < std::chrono::milliseconds(LIVE_IDLE_MS) && now >= next_live) lci = live_lci;
++			else if (live_lci && now - live_asked >= std::chrono::milliseconds(LIVE_IDLE_MS)) live_lci = 0;
++		}
++		if (lci)
++		{
++			next_live = now + std::chrono::milliseconds(LIVE_MS);
++			std::string body;
++			int code = get(path_ch + "&lci=" + std::to_string(lci) + "&name=" + http_url_enc(name), &body);
++			uint32_t v = 0;
++			BsxFiles got;
++			std::lock_guard<std::mutex> g(mtx);
++			auto it = got.end();
++			if (code == 200 && bsx_parse(body, &v, &got) && (it = got.find(bsx_file_key(lci, 0))) != got.end())
++			{
++				bool first = !live_data.count(lci);
++				live_data[lci].swap(it->second);
++				n_live++;
++				if (first) n_fetched++;   // the feed tries again at once
++			}
++		}
+ 		if (std::chrono::steady_clock::now() < next_poll)
+ 		{
+ 			std::unique_lock<std::mutex> lk(mtx);
+-			cv.wait_until(lk, next_poll, [this] { return quit || !wanted.empty() || !votes.empty(); });
++			auto until = next_poll;
++			if (live_lci && next_live < until) until = next_live;
++			cv.wait_until(lk, until, [this] { return quit || !wanted.empty() || !votes.empty(); });
+ 			continue;
+ 		}
+ 		next_poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index 17ae50c..4f1edc5 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -69,6 +69,14 @@ public:
+ 	void vote(uint16_t ch);
+ 	unsigned voted();                // answers the server took
+ 
++	// The live quiz's channels ($3F40-$3F4F): their file changes all the time;
++	// while the feed reads one (file() asked within LIVE_IDLE_MS) the thread
++	// fetches it again from /bsx/ch (with the player's name) every LIVE_MS.
++	static const uint16_t LIVE_FIRST = 0x3F40, LIVE_LAST = 0x3F4F;
++	static const unsigned LIVE_MS = 250, LIVE_IDLE_MS = 3000;
++	static bool live(uint16_t lci) { return lci >= LIVE_FIRST && lci <= LIVE_LAST; }
++	unsigned live_fetched();         // live fetches so far (tests)
++
+ private:
+ 	std::string host, path_key, path_ch, name;
+ 	uint16_t port;
+@@ -82,7 +90,10 @@ private:
+ 	std::map<uint16_t, std::vector<uint8_t>> chans;
+ 	std::deque<uint16_t> chan_order, wanted;
+ 	std::map<uint16_t, std::chrono::steady_clock::time_point> refused;
+-	unsigned n_fetched = 0, n_voted = 0;
++	unsigned n_fetched = 0, n_voted = 0, n_live = 0;
++	std::map<uint16_t, std::vector<uint8_t>> live_data;
++	uint16_t live_lci = 0;
++	std::chrono::steady_clock::time_point live_asked;
+ 	std::deque<uint16_t> votes;
+ 	std::thread thr;
+ 	void fetch(uint16_t lci);
+-- 
+2.43.0
+

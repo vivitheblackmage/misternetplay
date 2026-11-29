@@ -10,6 +10,11 @@
 # The binaries stay out of git (releases/ is ignored); the tag <version> in this
 # repo and in NES_MiSTer, SNES_MiSTer, Gameboy2P_MiSTer, GBA_MiSTer, NeoGeo_MiSTer, ao486_MiSTer, jtcores and Main_MiSTer marks their source.
 # The ao486 DOS kit floppy (NETPLAY.IMG) is built here (Open Watcom in Docker).
+# The updates (SPEC.md 1.2 and 7, Updates): releases/<version>/github/ holds
+# every file to attach to the GitHub release (tools/make_update_assets.py):
+# downloader's database, the SD card files, the servers and their signed
+# manifest. The signing key (NETPLAY_SIGN_KEY, ed25519 PEM) stays on this
+# computer; the servers get its public half and the repository (NETPLAY_REPO).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,12 +26,18 @@ cd "$root"
 
 fail() { echo "not released: $*"; exit 1; }
 
+repo="${NETPLAY_REPO:-vivitheblackmage/misternetplay}"
+signkey="${NETPLAY_SIGN_KEY:-$HOME/.config/netplay/update-signing.pem}"
+[ -f "$signkey" ] || fail "no update signing key at $signkey (NETPLAY_SIGN_KEY; openssl genpkey -algorithm ed25519)"
+updkey=$(openssl pkey -in "$signkey" -pubout -outform DER 2>/dev/null | tail -c 32 | base64) || true
+[ "${#updkey}" = 44 ] || fail "$signkey is not an ed25519 private key"
+
 # SOURCE.txt: where the binaries come from (the public repo's tag, the upstreams)
 write_source() {
 	{
 		echo "NES, SNES, Game Boy 2P, GBA wireless, Neo Geo, arcade and ao486 netplay $ver, $(date '+%Y-%m-%d')"
 		echo
-		echo "Source code: https://github.com/vivitheblackmage/misternetplay, tag $ver"
+		echo "Source code: https://github.com/$repo, tag $ver"
 		echo "  NES core:    github.com/MiSTer-devel/NES_MiSTer  $(sed -n 's/^NES_BASE=\(.......\).*/\1/p' setup.sh) + patches/NES_MiSTer ($(ls patches/NES_MiSTer/*.patch | wc -l) patches)"
 		echo "  SNES core:   github.com/MiSTer-devel/SNES_MiSTer $(sed -n 's/^SNES_BASE=\(.......\).*/\1/p' setup.sh) + patches/SNES_MiSTer ($(ls patches/SNES_MiSTer/*.patch | wc -l) patches)"
 		echo "  Game Boy 2P: github.com/pomstazlesa/Gameboy2PUW_MiSTer $(sed -n 's/^GB2P_BASE=\(.......\).*/\1/p' setup.sh) + patches/Gameboy2P_MiSTer ($(ls patches/Gameboy2P_MiSTer/*.patch | wc -l) patches)"
@@ -86,14 +97,23 @@ aver=$(python3 -I -c 'import sys, re; b=bytes(int(x,16) for x in open(sys.argv[1
 [ "$aver" = "$(git -C jtcores rev-parse --short=7 HEAD)" ] || fail "$arbf is version '$aver', jtcores is at $(git -C jtcores rev-parse --short=7 HEAD) (tools/jt_build.sh bubl)"
 [ "$arbf" -nt jtcores/cores/bubl/mister/cfgstr.hex ] || fail "$arbf is older than its OSD string (tools/jt_build.sh bubl)"
 
-# Main_MiSTer: rebuild (incremental)
-(cd Main_MiSTer && set +u && source setup_default_toolchain.sh >/dev/null && make -j8 >/dev/null) || fail "Main_MiSTer build"
+# Main_MiSTer: rebuild (incremental), with the release's version (its file
+# built again: make does not see a changed define)
+rm -f Main_MiSTer/bin/support/netplay/version_note.cpp.o
+(cd Main_MiSTer && set +u && source setup_default_toolchain.sh >/dev/null && make -j8 NETPLAY_VERSION="$ver" >/dev/null) || fail "Main_MiSTer build"
+LC_ALL=C grep -aq "^$ver\$" <(strings Main_MiSTer/bin/MiSTer) || fail "Main_MiSTer/bin/MiSTer does not carry $ver"
 
 # server
-if docker info >/dev/null 2>&1; then server/build.sh >/dev/null || fail "server build"; fi
-for f in netplay-server.exe netplay-server-linux-amd64 netplay-server-linux-arm64 netplay-server-linux-armv7 install-linux.sh; do
+# the server: its version and "release" (version.go); without Docker the
+# builds there must already be the release's
+if docker info >/dev/null 2>&1; then NETPLAY_VERSION="$ver" NETPLAY_RELEASE=1 NETPLAY_REPO="$repo" NETPLAY_UPDATE_KEY="$updkey" server/build.sh >/dev/null || fail "server build"; fi
+[ "$(server/build/netplay-server-linux-amd64 -version)" = "netplay-server $ver release" ] || fail "server/build is not the $ver release build (server/build.sh with NETPLAY_VERSION=$ver NETPLAY_RELEASE=1)"
+for f in server/build/netplay-server.exe server/build/netplay-server-linux-*; do
+	LC_ALL=C grep -aqF "$updkey" "$f" && LC_ALL=C grep -aqF "$repo" "$f" || fail "$f does not have the update key and $repo (server/build.sh with NETPLAY_REPO and NETPLAY_UPDATE_KEY)"
+done
+for f in netplay-server.exe netplay-server-linux-amd64 netplay-server-linux-arm64 netplay-server-linux-armv7 install-linux.sh make-magazine.bat; do
 	[ -f "server/build/$f" ] || fail "no server/build/$f (server/build.sh, needs Docker)"
-	for g in server/*.go server/install-linux.sh; do
+	for g in server/*.go server/radio_conv.wasm server/install-linux.sh; do
 		[ "server/build/$f" -nt "$g" ] || fail "server/build/$f is older than $g (server/build.sh, needs Docker)"
 	done
 done
@@ -101,18 +121,20 @@ done
 # the ao486 DOS kit floppy, from the committed sources (make_kit.sh takes it)
 tools/ao486/dos/netplay/build.sh dist/ao486-dos >/dev/null 2>&1 || fail "ao486 DOS kit build (tools/ao486/dos/netplay/build.sh, needs Docker)"
 
-tools/make_kit.sh >/dev/null
+# --keep-ini: the kit has netplay.ini.example, so copying it never replaces a
+# player's netplay.ini (netplay_on makes one from it when there is none)
+tools/make_kit.sh --keep-ini --updates "$repo" >/dev/null
 
 mkdir -p "$out/server"
-# the cores as on the SD card: _Netplay, with their build date (SPEC.md 1.1)
+# the cores as on the SD card: _Netplay/_Cores, with their build date (SPEC.md 1.1)
 d() { date -r "$1" +%Y%m%d; }
-mkdir -p "$out/_Netplay"
-cp NES_MiSTer/output_files/NES.rbf "$out/_Netplay/NES_netplay_$(d NES_MiSTer/output_files/NES.rbf).rbf"
-cp SNES_MiSTer/output_files/SNES.rbf "$out/_Netplay/SNES_netplay_$(d SNES_MiSTer/output_files/SNES.rbf).rbf"
-cp Gameboy2P_MiSTer/output_files/Gameboy.rbf "$out/_Netplay/GAMEBOY2P_netplay_$(d Gameboy2P_MiSTer/output_files/Gameboy.rbf).rbf"
-cp GBA_MiSTer/output_files/GBA.rbf "$out/_Netplay/GBA_netplay_$(d GBA_MiSTer/output_files/GBA.rbf).rbf"
-cp NeoGeo_MiSTer/output_files/NeoGeo.rbf "$out/_Netplay/NeoGeo_netplay_$(d NeoGeo_MiSTer/output_files/NeoGeo.rbf).rbf"
-cp ao486_MiSTer/output_files/ao486.rbf "$out/_Netplay/ao486_netplay_$(d ao486_MiSTer/output_files/ao486.rbf).rbf"
+mkdir -p "$out/_Netplay/_Cores"
+cp NES_MiSTer/output_files/NES.rbf "$out/_Netplay/_Cores/NES_netplay_$(d NES_MiSTer/output_files/NES.rbf).rbf"
+cp SNES_MiSTer/output_files/SNES.rbf "$out/_Netplay/_Cores/SNES_netplay_$(d SNES_MiSTer/output_files/SNES.rbf).rbf"
+cp Gameboy2P_MiSTer/output_files/Gameboy.rbf "$out/_Netplay/_Cores/GAMEBOY2P_netplay_$(d Gameboy2P_MiSTer/output_files/Gameboy.rbf).rbf"
+cp GBA_MiSTer/output_files/GBA.rbf "$out/_Netplay/_Cores/GBA_netplay_$(d GBA_MiSTer/output_files/GBA.rbf).rbf"
+cp NeoGeo_MiSTer/output_files/NeoGeo.rbf "$out/_Netplay/_Cores/NeoGeo_netplay_$(d NeoGeo_MiSTer/output_files/NeoGeo.rbf).rbf"
+cp ao486_MiSTer/output_files/ao486.rbf "$out/_Netplay/_Cores/ao486_netplay_$(d ao486_MiSTer/output_files/ao486.rbf).rbf"
 mkdir -p "$out/ao486"
 cp dist/ao486-dos/NETPLAY.IMG "$out/ao486/"
 cp tools/mister-scripts/ao486_netplay_install.sh tools/mister-scripts/ao486_netplay_uninstall.sh "$out/ao486/"
@@ -121,11 +143,15 @@ cp "$arbf" "$out/arcade/jtbubl-netplay_$(d "$arbf").rbf"
 cp tools/arcade/*.mra "$out/arcade/"
 cp Main_MiSTer/bin/MiSTer "$out/MiSTer_online"
 cp dist/netplay-kit.zip "$out/"
-cp server/build/netplay-server* server/build/install-linux.sh server/README.md "$out/server/"
+cp server/build/netplay-server* server/build/install-linux.sh server/build/make-magazine.bat server/README.md server/THIRD-PARTY.txt "$out/server/"
 chmod +x "$out/MiSTer_online" "$out"/server/netplay-server-linux-* "$out/server/install-linux.sh"
 write_source "$out/SOURCE.txt"
 cp RELEASE_NOTES.md "$out/"
 tools/make_bundle.sh "$out" >/dev/null       # mister-netplay-<version>.zip: everything ready in one file
+# what the GitHub release gets: the updates' files and the two zips
+python3 -I tools/make_update_assets.py --kit "$out/netplay-kit.zip" --server "$out/server" --version "$ver" --repo "$repo" \
+	--timestamp "$(git log -1 --format=%ct)" --key "$signkey" --out "$out/github" >/dev/null || fail "the update files (tools/make_update_assets.py)"
+cp "$out/netplay-kit.zip" "$out/mister-netplay-$ver.zip" "$out/github/"
 (cd "$out" && find . -type f ! -name md5sums.txt | sort | xargs -d '\n' md5sum > md5sums.txt)
 
 # Nothing private may be in a release (names, addresses, paths, e-mail)

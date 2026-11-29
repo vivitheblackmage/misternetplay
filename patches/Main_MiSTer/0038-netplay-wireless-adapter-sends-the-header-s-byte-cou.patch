@@ -1,8 +1,9 @@
 From 3f4e11a86049b0de83240369aad5dd511b0640d4 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Wed, 11 Nov 2026 21:59:27 +0100
-Subject: [PATCH 38/42] netplay: wireless adapter sends the header's byte count
- (Pokemon's parent: 1 byte, no word); adapter trace in /tmp/rfu_trace.txt
+Subject: [PATCH 038/106] netplay: wireless adapter sends the header's byte
+ count (Pokemon's parent: 1 byte, no word); adapter trace in
+ /tmp/rfu_trace.txt
 ---
  support/netplay/netplay.cpp     | 78 ++++++++++++++++++++++++++++++++-
  support/netplay/rfu.cpp         |  5 ++-

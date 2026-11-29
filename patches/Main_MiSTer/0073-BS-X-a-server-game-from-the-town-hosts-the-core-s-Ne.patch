@@ -1,0 +1,80 @@
+From 98b20242b04d7b76ca25885d6d9bb06fb1873b8e Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 19:14:37 +0100
+Subject: [PATCH 073/106] BS-X: a server game from the town hosts (the core's
+ Netplay option to Host); a room joins
+---
+ support/netplay/netplay.cpp | 12 ++++++++++--
+ support/netplay/netplay.h   |  3 +++
+ support/snes/bsx.cpp        |  4 +++-
+ 3 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index e682926..093ddd5 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2323,6 +2323,13 @@ bool netplay_server_game(const std::string &md5, std::string *path)
+ 
+ static const char *BSX_GO = "/tmp/np_bsx_go";
+ 
++static const char *osd_netplay_bits();
++
++void netplay_set_host()
++{
++	user_io_status_set(osd_netplay_bits(), 2);   // osd_modes[2]: Host
++}
++
+ bool netplay_start_core(const std::string &core, const std::string &kind, const std::string &id)
+ {
+ 	const char *prefix = !strcasecmp(core.c_str(), "NES") ? "NES_netplay_" :
+@@ -2368,7 +2375,7 @@ static void bsx_go_poll()
+ 		if (fscanf(f, "%7s %71s", k, i) == 2) { kind = k; id = i; state = 1; since = now_ms(); }
+ 		fclose(f);
+ 		unlink(BSX_GO);
+-		if (state == 1) Info(kind == "room" ? "Joining the room..." : "Getting the game...", 3000);
++		if (state == 1) Info(kind == "room" ? "Joining the room..." : "Getting the game: you host it,\nothers join from the rooms list.", 3000);
+ 		return;
+ 	}
+ 	std::string path;
+@@ -2376,7 +2383,8 @@ static void bsx_go_poll()
+ 	if (ok)
+ 	{
+ 		state = 2;
+-		printf("BS-X: loading %s\n", path.c_str());
++		printf("BS-X: loading %s (%s)\n", path.c_str(), kind == "room" ? "join" : "host");
++		if (kind == "game") netplay_set_host();
+ 		user_io_file_tx(path.c_str(), 1, 0, 0, 0);
+ 	}
+ 	else if (now_ms() - since > 30000)
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index e35e90e..717f24d 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -32,6 +32,9 @@ bool netplay_room_file(const std::string &room_id, std::string *path);
+ // once its lobby has it (/tmp/np_bsx_go). False: no such core.
+ bool netplay_server_game(const std::string &md5, std::string *path);
+ bool netplay_start_core(const std::string &core, const std::string &kind, const std::string &id);
++// The core's Netplay option to Host (a server game started from the town
++// opens a room; a room picked there joins through its file).
++void netplay_set_host();
+ bool netplay_neogeo_before(const char *name, int cd_en);
+ void netplay_neogeo_data(int index, uint32_t offset, const uint8_t *data, uint32_t len);
+ void netplay_neogeo_loaded(const char *name, int cd_en, uint32_t config);
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 075e5b9..1f4c931 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -175,7 +175,9 @@ static bool matchmaker(uint16_t ch)
+ 				Info("The game is not here yet:\ntry again in a moment.", 3000);
+ 				return false;
+ 			}
+-			printf("BS-X: loading the server game %s\n", path.c_str());
++			printf("BS-X: hosting the server game %s\n", path.c_str());
++			Info("You host it:\nothers join from the rooms list.", 3000);
++			netplay_set_host();
+ 			user_io_file_tx(path.c_str(), 1, 0, 0, 0);
+ 			return true;
+ 		}
+-- 
+2.43.0
+

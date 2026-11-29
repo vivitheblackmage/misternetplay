@@ -1,8 +1,8 @@
 From 468241530569ef5ecfb073400d0882970e8eb8f6 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sat, 14 Nov 2026 17:58:36 +0100
-Subject: [PATCH 44/46] netplay: Neo Geo ROM set identity from the program and
- M1 as the loader sends them (by their place in the core) plus the cart
+Subject: [PATCH 044/106] netplay: Neo Geo ROM set identity from the program
+ and M1 as the loader sends them (by their place in the core) plus the cart
  configuration: the same game from a Darksoft folder, a MAME zip or a .neo
  matches; T3n: a join with the program in two files
 ---

@@ -1,0 +1,500 @@
+From e5d7210a4ba06cf68edee709b314a42d000f2c41 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 24 Nov 2026 07:38:29 +0100
+Subject: [PATCH 085/106] Netplay: TLS fixes from the review: the handshake
+ first, the key sent only once the certificate is the one kept; no plain HTTP
+ when another thread met the server meanwhile; a server_pin= that is not a
+ fingerprint takes nothing; servers.txt read with netplay.ini and written
+ outside the lock, a failed write keeping the old file; ECDHE-ECDSA AEAD
+ suites only, no renegotiation, a failed seed never plain; 60 s for a whole
+ request; the first REG waits for the TLS meeting (10 s of tries, at most 15
+ s); h1 with the server's nonce (ERR nonce taken silently)
+---
+ support/netplay/http_req.cpp         | 152 ++++++++++++++++-----------
+ support/netplay/http_req.h           |   7 +-
+ support/netplay/netplay.cpp          |  39 +++++--
+ support/netplay/test/run_udp_test.sh |   1 +
+ support/netplay/test/test_tls.cpp    |  23 +++-
+ 5 files changed, 144 insertions(+), 78 deletions(-)
+
+diff --git a/support/netplay/http_req.cpp b/support/netplay/http_req.cpp
+index 5c248b6..1187055 100644
+--- a/support/netplay/http_req.cpp
++++ b/support/netplay/http_req.cpp
+@@ -55,9 +55,9 @@ static uint64_t mono_ms()
+ 
+ namespace {
+ 
+-std::mutex mu;
++std::mutex mu;                                  // the maps below (never held over a file or the network)
++std::mutex file_mu;                             // servers.txt being written
+ std::string pins_file;                          // "": kept in memory only
+-bool pins_read = false;
+ std::map<std::string, std::string> pins;        // "host:port" -> fingerprint (64 hex digits)
+ std::string ini_hp, ini_pin;                    // netplay.ini's server_pin=, for its server
+ std::map<std::string, uint64_t> plain_until;    // answered plain HTTP: TLS asked again after this
+@@ -67,6 +67,8 @@ std::string note;                               // http_tls_message's, once
+ const uint64_t PLAIN_AGAIN = 30 * 60 * 1000;
+ const int HANDSHAKE_WAIT = 3000;   // ms without a byte while meeting a server not yet known over TLS
+ const uint64_t DNS_KEEP = 5 * 60 * 1000;
++const uint64_t REQUEST_MAX = 60 * 1000;   // a whole request (the radio: until its stream starts)
++const char *const BAD_PIN = "!";           // a server_pin= that is not a fingerprint: nothing matches it
+ 
+ std::string hostport(const std::string &host, uint16_t port) { return host + ":" + std::to_string(port); }
+ 
+@@ -83,43 +85,44 @@ std::string clean_print(const std::string &in)
+ 	return out.size() == 64 ? out : "";
+ }
+ 
+-void read_pins()   // mu held
++// a pins file's lines (outside mu)
++std::map<std::string, std::string> load_pins(const std::string &file)
+ {
+-	if (pins_read) return;
+-	pins_read = true;
+-	if (pins_file.empty()) return;
+-	FILE *f = fopen(pins_file.c_str(), "r");
+-	if (!f) return;
++	std::map<std::string, std::string> out;
++	FILE *f = file.empty() ? nullptr : fopen(file.c_str(), "r");
++	if (!f) return out;
+ 	char line[300];
+ 	while (fgets(line, sizeof(line), f))
+ 	{
+ 		char hp[200], fp[100];
+ 		if (line[0] == '#' || sscanf(line, "%199s %99s", hp, fp) != 2) continue;
+ 		std::string c = clean_print(fp);
+-		if (!c.empty() && !pins.count(hp)) pins[hp] = c;
++		if (!c.empty() && !out.count(hp)) out[hp] = c;
+ 	}
+ 	fclose(f);
++	return out;
+ }
+ 
+-void write_pins()  // mu held: the whole file anew
++// the pins file anew from a copy of the map (outside mu; one writer at a
++// time); a write that fails leaves the old file
++void save_pins(const std::string &file, const std::map<std::string, std::string> &all)
+ {
+-	if (pins_file.empty()) return;
+-	std::string tmp = pins_file + ".new";
++	if (file.empty()) return;
++	std::lock_guard<std::mutex> g(file_mu);
++	std::string tmp = file + ".new";
+ 	FILE *f = fopen(tmp.c_str(), "w");
+ 	if (!f) return;
+ 	fprintf(f, "# The netplay servers' TLS certificates, kept the first time Main met each\n"
+ 	           "# (SPEC.md 7, Encryption). Remove a server's line only if you trust its new one.\n");
+-	for (auto &p : pins) fprintf(f, "%s %s\n", p.first.c_str(), p.second.c_str());
+-	fflush(f);
+-	fsync(fileno(f));
+-	fclose(f);
+-	rename(tmp.c_str(), pins_file.c_str());
++	for (auto &p : all) fprintf(f, "%s %s\n", p.first.c_str(), p.second.c_str());
++	bool ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
++	if (fclose(f) || !ok) { unlink(tmp.c_str()); return; }
++	rename(tmp.c_str(), file.c_str());
+ }
+ 
+ // the fingerprint a server must show ("" none yet)
+ std::string pin_of(const std::string &hp)  // mu held
+ {
+-	read_pins();
+ 	if (hp == ini_hp && !ini_pin.empty()) return ini_pin;
+ 	auto it = pins.find(hp);
+ 	return it == pins.end() ? "" : it->second;
+@@ -223,8 +226,11 @@ struct Link
+ 	int fd = -1;
+ 	std::unique_ptr<Tls> tls;
+ 	int wait_ms = 5000;
++	uint64_t deadline = 0;                  // the whole request (0: none, the radio's stream)
+ 	const std::function<bool()> *stop = nullptr;
+ 
++	bool late() const { return deadline && mono_ms() >= deadline; }
++
+ 	~Link() { if (fd >= 0) close(fd); }
+ 
+ 	static int low_read(void *ctx, unsigned char *buf, size_t len)
+@@ -236,7 +242,7 @@ struct Link
+ 			if (n > 0) return (int)n;
+ 			if (n == 0) return -1;
+ 			if (errno == EINTR) continue;
+-			if ((errno == EAGAIN || errno == EWOULDBLOCK) && wait_fd(l->fd, POLLIN, l->wait_ms, *l->stop)) continue;
++			if ((errno == EAGAIN || errno == EWOULDBLOCK) && !l->late() && wait_fd(l->fd, POLLIN, l->wait_ms, *l->stop)) continue;
+ 			return -1;
+ 		}
+ 	}
+@@ -249,7 +255,7 @@ struct Link
+ 			ssize_t n = ::send(l->fd, buf, len, MSG_NOSIGNAL);
+ 			if (n > 0) return (int)n;
+ 			if (n < 0 && errno == EINTR) continue;
+-			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_fd(l->fd, POLLOUT, 5000, *l->stop)) continue;
++			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !l->late() && wait_fd(l->fd, POLLOUT, 5000, *l->stop)) continue;
+ 			return -1;
+ 		}
+ 	}
+@@ -277,7 +283,7 @@ int plain_read(Link &l, char *buf, size_t n)
+ 		ssize_t r = ::recv(l.fd, buf, n, 0);
+ 		if (r >= 0) return (int)r;
+ 		if (errno == EINTR) continue;
+-		if ((errno == EAGAIN || errno == EWOULDBLOCK) && wait_fd(l.fd, POLLIN, l.wait_ms, *l.stop)) continue;
++		if ((errno == EAGAIN || errno == EWOULDBLOCK) && !l.late() && wait_fd(l.fd, POLLIN, l.wait_ms, *l.stop)) continue;
+ 		return -1;
+ 	}
+ }
+@@ -340,11 +346,23 @@ int tcp_connect(const std::string &host, uint16_t port, const std::function<bool
+ 
+ enum Opened { OPEN_OK, OPEN_FAIL, OPEN_NOT_TRUSTED };
+ 
++// the suites taken: the server's certificate is ECDSA P-256 (its own), so
++// ECDHE with ECDSA and AEAD only
++const uint16_t SUITES[] = {
++	BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++	BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
++	BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
++};
++
++const char *const NOT_KEPT = "Netplay: the server's certificate is not the one kept (netplay/servers.txt)";
++
+ // open: a connection with the request sent: TLS when the server speaks it
+ // (always when its fingerprint is kept), else plain HTTP: a server never met
+ // over TLS whose handshake failed (an older one) gets plain HTTP, and TLS is
+-// asked again after PLAIN_AGAIN. (A first meeting is trust on first use: on a
+-// network that blocks TLS then, the key goes plain as before TLS.)
++// asked again after PLAIN_AGAIN. The handshake comes first: the request (and
++// its key) goes only once the certificate is the one kept, or kept now. (A
++// first meeting is trust on first use: on a network that blocks TLS then,
++// the key goes plain as before TLS.)
+ Opened open_link(Link &l, const std::string &host, uint16_t port, const std::string &req,
+                  const std::function<bool()> &stop)
+ {
+@@ -373,46 +391,54 @@ Opened open_link(Link &l, const std::string &host, uint16_t port, const std::str
+ 		snprintf(t->pin.want, sizeof(t->pin.want), "%s", want.c_str());
+ 		br_ssl_engine_set_x509(&t->sc.eng, &t->pin.vtable);
+ 		br_ssl_engine_set_versions(&t->sc.eng, BR_TLS12, BR_TLS12);
++		br_ssl_engine_set_suites(&t->sc.eng, SUITES, sizeof(SUITES) / sizeof(SUITES[0]));
++		br_ssl_engine_add_flags(&t->sc.eng, BR_OPT_NO_RENEGOTIATION);
+ 		br_ssl_engine_set_buffer(&t->sc.eng, t->buf, sizeof(t->buf), 1);
+-		br_ssl_client_reset(&t->sc, nullptr, 0);
++		// (no random numbers here is this MiSTer's trouble, not the server's:
++		// never a reason for plain HTTP)
++		if (!br_ssl_client_reset(&t->sc, nullptr, 0)) return OPEN_FAIL;
+ 		br_sslio_init(&t->io, &t->sc.eng, Link::low_read, &l, Link::low_write, &l);
+-		bool sent = l.write_all(req);
++		bool met = br_sslio_flush(&t->io) == 0;   // the handshake, nothing sent yet
+ 		l.wait_ms = wait;
+-		if (sent)
++		if (met)
+ 		{
+-			// the handshake is done: a first meeting keeps the fingerprint
+-			std::lock_guard<std::mutex> g(mu);
+-			std::string kept = pin_of(hp);
+-			if (kept.empty())
+-			{
+-				pins[hp] = t->pin.got;
+-				write_pins();
+-			}
+-			else if (kept != t->pin.got)
++			// a first meeting keeps the fingerprint (another thread may have
++			// kept one meanwhile: it must be this one)
++			std::map<std::string, std::string> copy;
++			std::string file;
+ 			{
+-				note = "Netplay: the server's certificate is not the one kept (netplay/servers.txt)";
+-				return OPEN_NOT_TRUSTED;
++				std::lock_guard<std::mutex> g(mu);
++				std::string kept = pin_of(hp);
++				if (kept.empty())
++				{
++					pins[hp] = t->pin.got;
++					copy = pins;
++					file = pins_file;
++				}
++				else if (kept != t->pin.got)
++				{
++					note = NOT_KEPT;
++					return OPEN_NOT_TRUSTED;
++				}
++				plain_until.erase(hp);
+ 			}
+-			plain_until.erase(hp);
+-			return OPEN_OK;
++			if (!copy.empty()) save_pins(file, copy);
++			return l.write_all(req) ? OPEN_OK : OPEN_FAIL;
+ 		}
+ 		bool mismatch = t->pin.mismatch;
+ 		l.tls.reset();
+ 		close(l.fd);
+ 		l.fd = -1;
+-		if (mismatch || !want.empty())
++		std::lock_guard<std::mutex> g(mu);
++		if (mismatch)
+ 		{
+-			// a server met over TLS never gets plain HTTP (no way down for
+-			// someone on the way); its certificate changed, or TLS failed
+-			if (mismatch)
+-			{
+-				std::lock_guard<std::mutex> g(mu);
+-				note = "Netplay: the server's certificate is not the one kept (netplay/servers.txt)";
+-			}
+-			return mismatch ? OPEN_NOT_TRUSTED : OPEN_FAIL;
++			note = want == BAD_PIN ? "Netplay: server_pin= in netplay.ini is not a fingerprint" : NOT_KEPT;
++			return OPEN_NOT_TRUSTED;
+ 		}
+-		if (stop && stop()) return OPEN_FAIL;
+-		std::lock_guard<std::mutex> g(mu);
++		// a server met over TLS never gets plain HTTP (no way down for
++		// someone on the way), also when another thread met it while this
++		// handshake failed
++		if (!want.empty() || !pin_of(hp).empty() || (stop && stop())) return OPEN_FAIL;
+ 		plain_until[hp] = mono_ms() + PLAIN_AGAIN;
+ 	}
+ 	l.fd = tcp_connect(host, port, stop);
+@@ -424,15 +450,17 @@ Opened open_link(Link &l, const std::string &host, uint16_t port, const std::str
+ 
+ void http_tls_setup(const std::string &file, const std::string &host, uint16_t port, const std::string &pin)
+ {
++	std::map<std::string, std::string> loaded = load_pins(file);   // (the file outside mu)
++	bool blank = pin.find_first_not_of(" \t") == std::string::npos;
++	std::string cp = clean_print(pin);
+ 	std::lock_guard<std::mutex> g(mu);
+-	if (file != pins_file)
+-	{
+-		pins_file = file;
+-		pins.clear();
+-		pins_read = false;
+-	}
++	pins_file = file;
++	pins = loaded;
+ 	ini_hp = host.empty() ? "" : hostport(host, port);
+-	ini_pin = clean_print(pin);
++	// a server_pin= that is not a fingerprint takes nothing (never trust on
++	// first use in its place: its owner thinks the server is pinned)
++	ini_pin = blank ? "" : cp.empty() ? BAD_PIN : cp;
++	if (!blank && cp.empty()) note = "Netplay: server_pin= in netplay.ini is not a fingerprint";
+ }
+ 
+ bool http_tls_known(const std::string &host, uint16_t port)
+@@ -449,18 +477,19 @@ std::string http_tls_message()
+ 	return m;
+ }
+ 
+-std::string http_h1(const std::string &key, const std::string &msg)
++std::string http_h1(const std::string &key, const std::string &nonce, const std::string &msg)
+ {
+ 	br_hmac_key_context kc;
+ 	br_hmac_context hc;
+ 	br_hmac_key_init(&kc, &br_sha256_vtable, key.data(), key.size());
+ 	br_hmac_init(&hc, &kc, 0);
+-	br_hmac_update(&hc, msg.data(), msg.size());
++	std::string in = nonce + "\t" + msg;
++	br_hmac_update(&hc, in.data(), in.size());
+ 	unsigned char out[32];
+ 	br_hmac_out(&hc, out);
+ 	char hex[33];
+ 	for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", out[i]);
+-	return std::string("h1:") + hex;
++	return "h1:" + nonce + ":" + hex;
+ }
+ 
+ int http_request(const std::string &host, uint16_t port, const char *method, const std::string &path,
+@@ -476,6 +505,7 @@ int http_request(const std::string &host, uint16_t port, const char *method, con
+ 	}
+ 	req += "\r\n" + body;
+ 	Link l;
++	l.deadline = mono_ms() + REQUEST_MAX;   // (a server that sends a byte now and then holds nothing for long)
+ 	if (open_link(l, host, port, req, stop) != OPEN_OK) return -1;
+ 	std::string resp;
+ 	char buf[4096];
+@@ -501,6 +531,7 @@ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+ {
+ 	Link l;
+ 	l.wait_ms = 10000;
++	l.deadline = mono_ms() + REQUEST_MAX;   // until the stream starts (its body may go on for hours)
+ 	if (open_link(l, host, port, "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n", stop) != OPEN_OK)
+ 		return -1;
+ 	std::string head;
+@@ -521,6 +552,7 @@ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+ 			}
+ 			if (sscanf(head.c_str(), "HTTP/1.%*d %d", &code) != 1) { code = -1; break; }
+ 			if (code != 200) break;
++			l.deadline = 0;
+ 			if (head.size() > hdr + 4 && !on_data(head.data() + hdr + 4, head.size() - hdr - 4)) break;
+ 			head.clear();
+ 			continue;
+diff --git a/support/netplay/http_req.h b/support/netplay/http_req.h
+index b9b1e0f..0cd584b 100644
+--- a/support/netplay/http_req.h
++++ b/support/netplay/http_req.h
+@@ -48,8 +48,9 @@ bool http_tls_known(const std::string &host, uint16_t port);
+ std::string http_tls_message();
+ 
+ // http_h1: a REG's or BYE's key field for a server known over TLS (SPEC.md 7):
+-// "h1:" and the first 16 bytes of HMAC-SHA256 with the key over msg (the
+-// packet without its key field), as hex.
+-std::string http_h1(const std::string &key, const std::string &msg);
++// "h1:<nonce>:<mac>", the mac the first 16 bytes of HMAC-SHA256 with the key
++// over the nonce (16 hex digits the server gave this address), a tab and msg
++// (the packet without its key field), as hex.
++std::string http_h1(const std::string &key, const std::string &nonce, const std::string &msg);
+ 
+ #endif
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 8dba0c0..872b698 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -81,7 +81,7 @@ struct Config
+ 	bool     direct = true;               // server mode: try hole punching
+ 	char     bsx[8] = {};                 // Satellaview: server, sd, off (empty: server when server= is set)
+ 	bool     member = true;               // a member card (member.cpp): off with member=off
+-	char     server_pin[100] = {};        // the server's TLS fingerprint ahead (http_req.h; else kept the first time)
++	char     server_pin[160] = {};        // the server's TLS fingerprint ahead (http_req.h; else kept the first time)
+ };
+ 
+ // Player names: letters, digits, space and -_. , at most NP_NAME_MAX (the server
+@@ -409,7 +409,7 @@ public:
+ 		build_reg();
+ 		// a server not yet met over TLS: meet it first (a HEAD with no key in
+ 		// it, which keeps its fingerprint), so the first REG does not carry
+-		// the key in clear (SPEC.md 7, Encryption); tick() waits at most 3 s
++		// the key in clear (SPEC.md 7, Encryption); tick() waits for it
+ 		t_made_ = now_ms();
+ 		if (reg_h1_) register_now(0);
+ 		else
+@@ -418,13 +418,15 @@ public:
+ 			std::string h = ms_.host;
+ 			uint16_t p = ms_.port;
+ 			std::thread([done, h, p] {
+-				// (again while nothing answers: the server may be starting)
+-				uint64_t until = now_ms() + 3000;
++				// again while nothing answers (the server may be starting),
++				// for PROBE_MAX in all
++				uint64_t until = now_ms() + PROBE_MAX;
++				std::function<bool()> late = [until] { return now_ms() >= until; };
+ 				do
+ 				{
+-					if (http_request(h, p, "HEAD", "/", "", nullptr, nullptr, 1 << 16, nullptr) > 0 || http_tls_known(h, p)) break;
++					if (http_request(h, p, "HEAD", "/", "", nullptr, nullptr, 1 << 16, late) > 0 || http_tls_known(h, p)) break;
+ 					usleep(200000);
+-				} while (now_ms() < until);
++				} while (!late());
+ 				*done = true;
+ 			}).detach();
+ 		}
+@@ -448,9 +450,11 @@ public:
+ 			// (and h1 once the server is known over TLS: the lobby's requests meet it)
+ 			if (member_cached(ms_) != reg_ticket_ || (!reg_h1_ && http_tls_known(ms_.host, ms_.port))) build_reg();
+ 		}
+-		// (meeting it over TLS first, above; now may be from before t_made_:
+-		// the loop takes it before open_server, so no now - t_made_ here)
+-		bool hold = !reg_h1_ && !*probed_ && now < t_made_ + 3000;
++		// (meeting it over TLS first, above: until the meeting is over, which
++		// has PROBE_MAX, at most HOLD_MAX for a lookup that hangs; now may be
++		// from before t_made_: the loop takes it before open_server, so no
++		// now - t_made_ here)
++		bool hold = !reg_h1_ && !*probed_ && now < t_made_ + HOLD_MAX;
+ 		if (!hold && now - t_reg_ >= (registered_ ? 3000u : 1000u))
+ 		{
+ 			if (!reg_h1_ && http_tls_known(ms_.host, ms_.port)) build_reg();
+@@ -576,7 +580,7 @@ private:
+ 	// key itself (an older server)
+ 	std::string key_field(const std::string &msg)
+ 	{
+-		return http_tls_known(ms_.host, ms_.port) ? http_h1(key_, msg) : std::string(key_);
++		return http_tls_known(ms_.host, ms_.port) ? http_h1(key_, nonce_, msg) : std::string(key_);
+ 	}
+ 
+ 	void build_reg()
+@@ -652,6 +656,18 @@ private:
+ 			snprintf(text, sizeof(text), "Netplay: %d in the room: %s", count, names);
+ 			notice(text);
+ 		}
++		else if (k >= 2 && f[0] == "ERR" && !f[1].compare(0, 6, "nonce ") && f[1].size() == 22
++		         && f[1].find_first_not_of("0123456789abcdef", 6) == std::string::npos)
++		{
++			// h1's nonce for this address (the first REG, the 5 minutes gone,
++			// a server started anew): the REG again with it, at once
++			if (strcmp(nonce_, f[1].c_str() + 6))
++			{
++				snprintf(nonce_, sizeof(nonce_), "%s", f[1].c_str() + 6);
++				build_reg();
++				register_now(now_ms());
++			}
++		}
+ 		else if (k >= 2 && f[0] == "ERR")
+ 		{
+ 			registered_ = false;
+@@ -741,6 +757,9 @@ private:
+ 	std::string md5_;
+ 	bool session_rx_ = false;              // a session packet arrived: the pairing is settled
+ 	bool reg_h1_ = false;                  // the REG carries h1 (the server is known over TLS)
++	char nonce_[17] = "0000000000000000";  // h1's nonce, from the server ("ERR nonce"; zeros: none yet)
++	static const uint64_t PROBE_MAX = 10000;   // the TLS meeting before the first REG, all its tries
++	static const uint64_t HOLD_MAX = 15000;    // the first REG waits for it at most (a server only UDP reaches)
+ 	std::shared_ptr<std::atomic<bool>> probed_ = std::make_shared<std::atomic<bool>>(false);   // the meeting over TLS is over
+ 	uint64_t t_made_ = 0;
+ 	uint64_t t_closed_ = 0;                // the first "ERR members only" since the last OK (0: none)
+diff --git a/support/netplay/test/run_udp_test.sh b/support/netplay/test/run_udp_test.sh
+index e2c149a..0f6b48d 100755
+--- a/support/netplay/test/run_udp_test.sh
++++ b/support/netplay/test/run_udp_test.sh
+@@ -120,6 +120,7 @@ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ] && grep -q "TLS on port" "$tmp/s
+ 		grep -q "$fp" "$tmp/$side/netplay/servers.txt" 2>/dev/null || { echo "$side: the server's fingerprint not kept (no TLS?)"; ok=0; }
+ 	done
+ 	grep -q "the key in clear" "$tmp/server.log" && { echo "server: a REG with the key in clear"; ok=0; }
++	grep -q "server: nonce" "$tmp/host.log" "$tmp/join.log" && { echo "h1's nonce shown on the OSD"; ok=0; }
+ fi
+ # through a server: the path the session took, and the names
+ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ] && [ "${NP_SYSTEM:-}" != gba ] && [ "${NP_SYSTEM:-}" != ao486 ]; then
+diff --git a/support/netplay/test/test_tls.cpp b/support/netplay/test/test_tls.cpp
+index a50c055..7116363 100644
+--- a/support/netplay/test/test_tls.cpp
++++ b/support/netplay/test/test_tls.cpp
+@@ -5,7 +5,8 @@
+ //     the requests go over TLS, the radio's stream too; kept over a restart;
+ //   - another certificate at the same address is refused, with no plain HTTP
+ //     either, and said once for the OSD; server_pin= (with spaces, as the
+-//     admin page shows it) takes it;
++//     admin page shows it) takes it; one that is not a fingerprint takes
++//     nothing and says so;
+ //   - a server without TLS gets plain HTTP and is not kept, but a server met
+ //     over TLS never gets plain HTTP;
+ //   - h1's HMAC against a vector made with Python's hmac.
+@@ -89,8 +90,8 @@ int main()
+ 		printf("SKIP test_tls: NP_BSX_SERVER not set or missing\n");
+ 		return 0;
+ 	}
+-	CHECK(http_h1("k", "NPS1 REG\taaaaaaaa\thost\tBo") == "h1:643df73c4d8a129a4ff9ef9312b737f6", "h1: %s",
+-	      http_h1("k", "NPS1 REG\taaaaaaaa\thost\tBo").c_str());
++	CHECK(http_h1("k", "0123456789abcdef", "NPS1 REG\taaaaaaaa\thost\tBo") == "h1:0123456789abcdef:f92c19030719b4c352dfc1db9368344e",
++	      "h1: %s", http_h1("k", "0123456789abcdef", "NPS1 REG\taaaaaaaa\thost\tBo").c_str());
+ 
+ 	char tmpl[] = "/tmp/test_tls.XXXXXX";
+ 	if (!mkdtemp(tmpl)) { printf("FAIL: no temp folder\n"); return 1; }
+@@ -140,9 +141,21 @@ int main()
+ 	http_tls_setup(pins, "127.0.0.1", 47893, grouped);
+ 	code = http_request("127.0.0.1", 47893, "GET", "/rooms?key=k", "", nullptr, &body, 1 << 16, never);
+ 	CHECK(code == 200, "server_pin=: %d", code);
+-	http_tls_setup(pins, "127.0.0.1", 47893, "not a fingerprint");
++	// a server_pin= that is not a fingerprint takes nothing, even with this
++	// server's fingerprint kept in the file (never trust on first use in its
++	// place), and says so
++	std::string pins3 = tmp + "/servers3.txt";
++	std::ofstream(pins3) << "127.0.0.1:47893 " << fb << "\n";
++	http_tls_message();
++	http_tls_setup(pins3, "127.0.0.1", 47893, "SHA256 Fingerprint=" + fb);
+ 	code = http_request("127.0.0.1", 47893, "GET", "/rooms?key=k", "", nullptr, &body, 1 << 16, never);
+-	CHECK(code == -1, "a bad server_pin= fell back on the old one, which is not this server's: %d", code);
++	CHECK(code == -1, "a bad server_pin= let the request through: %d", code);
++	m = http_tls_message();
++	CHECK(m.find("server_pin") != std::string::npos, "the OSD line for a bad server_pin=: %s", m.c_str());
++	CHECK(http_tls_known("127.0.0.1", 47893), "a bad server_pin= sends the key in REG");
++	http_tls_setup(pins3, "127.0.0.1", 47893, "");
++	code = http_request("127.0.0.1", 47893, "GET", "/rooms?key=k", "", nullptr, &body, 1 << 16, never);
++	CHECK(code == 200, "the file's fingerprint without server_pin=: %d", code);
+ 
+ 	// a server without TLS: plain HTTP, not kept; never for one met over TLS
+ 	pid_t pc = run_server(bin, tmp + "/c", "port=47894\nkey=k\nbsx=off\nmembers=off\nhistory=off\nadmin=off\ntls=off\n");
+-- 
+2.43.0
+

@@ -1,0 +1,87 @@
+From bb76e7e5700a14b9b6a099a9cabfc7e5a09581f5 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 29 Nov 2026 01:59:16 +0100
+Subject: [PATCH 103/106] BS-X: fast channels fetched with the player's name
+ and member ticket (the arena's lobby counts them in from its parts; a server
+ needing a member card refused them without); test_bsx_program's off-the-air
+ case independent of the time of day
+---
+ support/netplay/test/test_bsx_net.cpp     | 7 +++++--
+ support/netplay/test/test_bsx_program.cpp | 8 +++++---
+ support/snes/bsx_net.cpp                  | 7 +++++--
+ 3 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 789cd2b..66c2e17 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -197,7 +197,10 @@ static void test_room_index()
+ // The fast channels (ROADMAP 6K I2): want() fetches GET /bsx/ch for a channel
+ // in $3000-$3EFF only, file(lci, 0) has it then and fetched() counts it; a
+ // channel the server lacks (404) is not asked again at once; a new broadcast
+-// forgets the fetched ones. Against a small HTTP server in this test.
++// forgets the fetched ones. A fast channel is asked with the player's name
++// (and member ticket), as the live ones: a server that needs a member card
++// refuses a request without, and the arena counts a player in from its parts
++// (bsx_duel.go). Against a small HTTP server in this test.
+ static void test_fast()
+ {
+ 	int ls = socket(AF_INET, SOCK_STREAM, 0);
+@@ -251,7 +254,7 @@ static void test_fast()
+ 			else if (line.find("GET /bsx/ch?") == 0)
+ 			{
+ 				ch_asks++;
+-				if (line.find("lci=12288 ") != std::string::npos) b = body(1, {{bsx_file_key(0x3000, 0), "PICTURE"}});
++				if (line.find("lci=12288&name=Alex%20B ") != std::string::npos) b = body(1, {{bsx_file_key(0x3000, 0), "PICTURE"}});
+ 				else { code = 404; missing_asks++; }
+ 			}
+ 			else if (line.find("GET /bsx?") == 0)
+diff --git a/support/netplay/test/test_bsx_program.cpp b/support/netplay/test/test_bsx_program.cpp
+index be03513..4cec09a 100644
+--- a/support/netplay/test/test_bsx_program.cpp
++++ b/support/netplay/test/test_bsx_program.cpp
+@@ -387,15 +387,17 @@ static void test_server(const char *bin)
+ 	test_stream(dir, games, port);
+ 	test_broadcast(dir, port);
+ 
+-	// off the air: a time that is not now (all days but today, an hour long, 12 hours away)
++	// off the air: a time that is not now (an hour, 12 hours away; every day but
++	// yesterday: the days are read, and 12 hours from now is today or tomorrow
++	// whatever the time, which "all but today" was not before noon)
+ 	kill(srv, SIGTERM);
+ 	waitpid(srv, nullptr, 0);
+ 	time_t now = time(nullptr);
+ 	struct tm lt;
+ 	localtime_r(&now, &lt);
+-	int today = (lt.tm_wday + 6) % 7, from = ((lt.tm_hour + 12) % 24) * 60;
++	int yesterday = (lt.tm_wday + 5) % 7, from = ((lt.tm_hour + 12) % 24) * 60;
+ 	char meta[200];
+-	snprintf(meta, sizeof(meta), "{\"Test Game\":{\"hours\":[{\"days\":%d,\"from\":%d,\"to\":%d}]}}", 0x7F & ~(1 << today), from, from + 60);
++	snprintf(meta, sizeof(meta), "{\"Test Game\":{\"hours\":[{\"days\":%d,\"from\":%d,\"to\":%d}]}}", 0x7F & ~(1 << yesterday), from, from + 60);
+ 	write_file(dir + "/bsx/programs.json", meta);
+ 	srv = run_server(bin, dir + "/netplay-server.ini");
+ 	up = false;
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index b0cf14a..678b5d6 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -193,11 +193,14 @@ unsigned BsxNet::fetched()
+ 	return n_fetched;
+ }
+ 
+-// fetch: one fast channel from the server (on the thread)
++// fetch: one fast channel from the server (on the thread), with the player's
++// name and member ticket as the live channels: a server that needs a member
++// card refuses a request without, and the arena counts a player in from the
++// first of its parts, so the others see them while their program still loads
+ void BsxNet::fetch(uint16_t lci)
+ {
+ 	std::string body;
+-	int code = get(path_ch + "&lci=" + std::to_string(lci), &body);
++	int code = get(path_ch + "&lci=" + std::to_string(lci) + who(), &body);
+ 	uint32_t v = 0;
+ 	BsxFiles got;
+ 	std::lock_guard<std::mutex> g(mtx);
+-- 
+2.43.0
+

@@ -1,0 +1,155 @@
+From 5fa847792993b71466c1520383d241f2d706ec8e Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 24 Nov 2026 22:32:48 +0100
+Subject: [PATCH 086/106] Netplay: a member's ticket goes in a REG only as its
+ MAC (t2) to a server known over TLS whose hello says t2 (H2c): the id from
+ the ticket's hash, the mac keyed with that hash over h1's nonce and the
+ packet; to an older server t= as before
+---
+ support/netplay/http_req.cpp      | 19 +++++++++++++++++++
+ support/netplay/http_req.h        |  6 ++++++
+ support/netplay/member.cpp        |  4 +++-
+ support/netplay/member.h          |  1 +
+ support/netplay/netplay.cpp       | 15 ++++++++++-----
+ support/netplay/test/test_tls.cpp |  7 ++++++-
+ 6 files changed, 45 insertions(+), 7 deletions(-)
+
+diff --git a/support/netplay/http_req.cpp b/support/netplay/http_req.cpp
+index 1187055..3735469 100644
+--- a/support/netplay/http_req.cpp
++++ b/support/netplay/http_req.cpp
+@@ -492,6 +492,25 @@ std::string http_h1(const std::string &key, const std::string &nonce, const std:
+ 	return "h1:" + nonce + ":" + hex;
+ }
+ 
++static std::string sha256_hex(const std::string &in)
++{
++	br_sha256_context c;
++	br_sha256_init(&c);
++	br_sha256_update(&c, in.data(), in.size());
++	unsigned char out[32];
++	br_sha256_out(&c, out);
++	char hex[65];
++	for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", out[i]);
++	return std::string(hex, 64);
++}
++
++std::string http_t2(const std::string &ticket, const std::string &nonce, const std::string &msg)
++{
++	std::string th = sha256_hex("NPT1" + ticket);   // what the server keeps of the ticket
++	std::string mac = http_h1(th, nonce, msg);       // "h1:<nonce>:<mac>"
++	return sha256_hex("NPI1" + th).substr(0, 16) + ":" + mac.substr(mac.rfind(':') + 1);
++}
++
+ int http_request(const std::string &host, uint16_t port, const char *method, const std::string &path,
+                  const std::string &body, const char *ctype, std::string *out, size_t limit,
+                  const std::function<bool()> &stop)
+diff --git a/support/netplay/http_req.h b/support/netplay/http_req.h
+index 0cd584b..cdf9510 100644
+--- a/support/netplay/http_req.h
++++ b/support/netplay/http_req.h
+@@ -53,4 +53,10 @@ std::string http_tls_message();
+ // (the packet without its key field), as hex.
+ std::string http_h1(const std::string &key, const std::string &nonce, const std::string &msg);
+ 
++// http_t2: a REG's ticket field for a server whose hello said t2 (SPEC.md 7,
++// H2c), after "t2=": "<id>:<mac>", the id 16 hex digits of SHA-256 over "NPI1"
++// and the ticket's hash (SHA-256 over "NPT1" and the ticket, as hex), the mac
++// as http_h1's keyed with that hash. The ticket itself never travels.
++std::string http_t2(const std::string &ticket, const std::string &nonce, const std::string &msg);
++
+ #endif
+diff --git a/support/netplay/member.cpp b/support/netplay/member.cpp
+index 49d1535..76052b7 100644
+--- a/support/netplay/member.cpp
++++ b/support/netplay/member.cpp
+@@ -250,7 +250,7 @@ std::string member_ticket(const MemberServer &s, const std::function<bool()> &st
+ 	std::string q = "?key=" + enc(s.key.empty() ? "-" : s.key);
+ 	uint8_t seed[32], secret[64], pub[32], sig[64];
+ 	struct Wipe { uint8_t *p; ~Wipe() { crypto_wipe(p, 32); } } wipe { seed };   // the key off the stack on every way out
+-	bool have_seed = false;
++	bool have_seed = false, t2 = false;
+ 	std::string f[5];
+ 	for (int attempt = 0; attempt < 2; attempt++)
+ 	{
+@@ -261,6 +261,7 @@ std::string member_ticket(const MemberServer &s, const std::function<bool()> &st
+ 		if (code != 200) return later(60, "");
+ 		if (fields(body, f, 5) < 4 || f[0] != "NPH1" || !is_hex(f[1], 32) || !is_hex(f[2], 32)) return later(600, "");
+ 		const std::string server = f[1], nonce = f[2];
++		t2 = ("," + f[3] + ",").find(",t2,") != std::string::npos;   // the capabilities: "members,required,t2"
+ 
+ 		if (!have_seed)
+ 		{
+@@ -308,6 +309,7 @@ std::string member_ticket(const MemberServer &s, const std::function<bool()> &st
+ 	cache.login.ticket = f[1];
+ 	cache.login.name = f[2];
+ 	cache.login.number = f[3];
++	cache.login.t2 = t2;
+ 	time_t now = now_s();
+ 	cache.until = now + secs;
+ 	cache.renew = now + (secs > 1200 ? secs - 600 : secs / 2);   // renewed well before its end
+diff --git a/support/netplay/member.h b/support/netplay/member.h
+index e845c58..38853ce 100644
+--- a/support/netplay/member.h
++++ b/support/netplay/member.h
+@@ -28,6 +28,7 @@ struct MemberLogin
+ {
+ 	std::string ticket;  // "" none
+ 	std::string name;    // the name the server gave (another when the asked one is taken)
++	bool        t2 = false;  // hello said t2: a REG may carry the ticket's MAC instead (SPEC.md 7, H2c)
+ 	std::string number;  // NP-XXXX-XXXX
+ };
+ 
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 872b698..1500b45 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -588,12 +588,17 @@ private:
+ 		std::string rest = std::string(room_) + "\t" + (host_ ? "host" : "join") + "\t" + name_ + "\t" + local_ + "\t" +
+ 		                   core_ + "\t" + md5_ + "\t" + game_;
+ 		// a member's ticket (member.cpp, SPEC.md 7, Members) as a 10th field:
+-		// there is one only when the server's hello said members
+-		reg_ticket_ = member_cached(ms_);
+-		if (!reg_ticket_.empty() && rest.size() + reg_ticket_.size() + 80 < sizeof(reg_)) rest += "\tt=" + reg_ticket_;
+-		else reg_ticket_.clear();
++		// there is one only when the server's hello said members; to a server
++		// known over TLS whose hello said t2, only its MAC (H2c: the ticket
++		// never goes in clear), else the ticket itself (an older server)
++		MemberLogin ml;
++		reg_ticket_ = member_cached(ms_, &ml);
+ 		reg_h1_ = http_tls_known(ms_.host, ms_.port);
+-		std::string m = "NPS1 REG\t" + key_field("NPS1 REG\t" + rest) + "\t" + rest;
++		std::string tf = reg_ticket_.empty() ? "" :
++		                 reg_h1_ && ml.t2 ? "t2=" + http_t2(reg_ticket_, nonce_, "NPS1 REG\t" + rest) : "t=" + reg_ticket_;
++		if (!tf.empty() && rest.size() + tf.size() + 80 < sizeof(reg_)) rest += "\t" + tf;
++		else reg_ticket_.clear();
++		std::string m = "NPS1 REG\t" + (reg_h1_ ? http_h1(key_, nonce_, "NPS1 REG\t" + rest) : std::string(key_)) + "\t" + rest;
+ 		snprintf(reg_, sizeof(reg_), "%s", m.c_str());
+ 	}
+ 
+diff --git a/support/netplay/test/test_tls.cpp b/support/netplay/test/test_tls.cpp
+index 7116363..ea6a4db 100644
+--- a/support/netplay/test/test_tls.cpp
++++ b/support/netplay/test/test_tls.cpp
+@@ -83,12 +83,17 @@ static std::string wait_print(const std::string &dir, bool *up)
+ 
+ int main()
+ {
++	// H2c: a REG's t2 (the vector the server's TestRegTicketMAC has too)
++	CHECK(http_t2("0123456789abcdef0123456789abcdef", "0123456789abcdef", "NPS1 REG\taaaaaaaa\thost\tBo") ==
++	          "aabb3651bc9b4409:1e65d2ba7a47dd045a4567d49c1f1449",
++	      "t2: %s", http_t2("0123456789abcdef0123456789abcdef", "0123456789abcdef", "NPS1 REG\taaaaaaaa\thost\tBo").c_str());
++
+ 	const char *bin = getenv("NP_BSX_SERVER");
+ 	struct stat sb;
+ 	if (!bin || stat(bin, &sb))
+ 	{
+ 		printf("SKIP test_tls: NP_BSX_SERVER not set or missing\n");
+-		return 0;
++		return fails ? 1 : 0;
+ 	}
+ 	CHECK(http_h1("k", "0123456789abcdef", "NPS1 REG\taaaaaaaa\thost\tBo") == "h1:0123456789abcdef:f92c19030719b4c352dfc1db9368344e",
+ 	      "h1: %s", http_h1("k", "0123456789abcdef", "NPS1 REG\taaaaaaaa\thost\tBo").c_str());
+-- 
+2.43.0
+

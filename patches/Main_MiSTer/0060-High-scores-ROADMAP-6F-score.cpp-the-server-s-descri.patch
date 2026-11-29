@@ -1,0 +1,939 @@
+From ecab8eebabad973cf246be9f6b1020e5cca9da3a Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 18:09:00 +0100
+Subject: [PATCH 060/106] High scores (ROADMAP 6F): score.cpp (the server's
+ description for the game's md5, the core's score watch over
+ SCORE_SET/SCORE_GET, POST /score when a score settles), score_logic.cpp
+ (formats, ScoreTracker), http_req.cpp shared with the BS-X fetch; T3h
+ test_score
+---
+ support/netplay/http_req.cpp        |  93 +++++++++++++++
+ support/netplay/http_req.h          |  21 ++++
+ support/netplay/netplay.cpp         |  14 +++
+ support/netplay/score.cpp           | 162 ++++++++++++++++++++++++++
+ support/netplay/score.h             |  14 +++
+ support/netplay/score_logic.cpp     | 142 +++++++++++++++++++++++
+ support/netplay/score_logic.h       |  59 ++++++++++
+ support/netplay/test/Makefile       |  17 ++-
+ support/netplay/test/test_score.cpp | 171 ++++++++++++++++++++++++++++
+ support/snes/bsx_net.cpp            |  83 +-------------
+ 10 files changed, 691 insertions(+), 85 deletions(-)
+ create mode 100644 support/netplay/http_req.cpp
+ create mode 100644 support/netplay/http_req.h
+ create mode 100644 support/netplay/score.cpp
+ create mode 100644 support/netplay/score.h
+ create mode 100644 support/netplay/score_logic.cpp
+ create mode 100644 support/netplay/score_logic.h
+ create mode 100644 support/netplay/test/test_score.cpp
+
+diff --git a/support/netplay/http_req.cpp b/support/netplay/http_req.cpp
+new file mode 100644
+index 0000000..8453a58
+--- /dev/null
++++ b/support/netplay/http_req.cpp
+@@ -0,0 +1,93 @@
++// A small HTTP/1.0 client for Main's own threads: see http_req.h.
++#include "http_req.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <netdb.h>
++#include <poll.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++std::string http_url_enc(const std::string &in)
++{
++	std::string out;
++	for (unsigned char c : in)
++	{
++		if (isalnum(c) || strchr("-_.~", c)) out += (char)c;
++		else { char h[4]; snprintf(h, sizeof(h), "%%%02X", c); out += h; }
++	}
++	return out;
++}
++
++static bool wait_fd(int fd, short ev, int ms, const std::function<bool()> &stop)
++{
++	for (int t = 0; t < ms; t += 200)
++	{
++		if (stop && stop()) return false;
++		pollfd pf { fd, ev, 0 };
++		int r = poll(&pf, 1, 200);
++		if (r > 0) return true;
++		if (r < 0 && errno != EINTR) return false;
++	}
++	return false;
++}
++
++int http_request(const std::string &host, uint16_t port, const char *method, const std::string &path,
++                 const std::string &body, const char *ctype, std::string *out, size_t limit,
++                 const std::function<bool()> &stop)
++{
++	addrinfo hints {}, *res = nullptr;
++	hints.ai_family = AF_INET;
++	hints.ai_socktype = SOCK_STREAM;
++	char ps[8];
++	snprintf(ps, sizeof(ps), "%u", port);
++	if (getaddrinfo(host.c_str(), ps, &hints, &res) || !res) return -1;
++	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++	bool ok = fd >= 0;
++	if (ok && connect(fd, res->ai_addr, res->ai_addrlen) < 0)
++	{
++		int err = 0;
++		socklen_t el = sizeof(err);
++		ok = errno == EINPROGRESS && wait_fd(fd, POLLOUT, 3000, stop)
++		  && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) && !err;
++	}
++	freeaddrinfo(res);
++	std::string req = std::string(method) + " " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n";
++	if (!body.empty() || !strcmp(method, "POST"))
++	{
++		char cl[64];
++		snprintf(cl, sizeof(cl), "Content-Length: %zu\r\n", body.size());
++		req += std::string("Content-Type: ") + (ctype ? ctype : "application/octet-stream") + "\r\n" + cl;
++	}
++	req += "\r\n" + body;
++	for (size_t sent = 0; ok && sent < req.size(); )
++	{
++		ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
++		if (n > 0) sent += (size_t)n;
++		else if (n < 0 && errno == EAGAIN) ok = wait_fd(fd, POLLOUT, 5000, stop);
++		else ok = false;
++	}
++	std::string resp;
++	char buf[4096];
++	while (ok)
++	{
++		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
++		if (n == 0) break;
++		if (n < 0)
++		{
++			if (errno == EAGAIN || errno == EWOULDBLOCK) { ok = wait_fd(fd, POLLIN, 5000, stop); continue; }
++			ok = false;
++			break;
++		}
++		if (resp.size() + n > limit + 4096) { ok = false; break; }
++		resp.append(buf, n);
++	}
++	if (fd >= 0) close(fd);
++	size_t hdr = resp.find("\r\n\r\n");
++	int code = 0;
++	if (!ok || hdr == std::string::npos || sscanf(resp.c_str(), "HTTP/1.%*d %d", &code) != 1) return -1;
++	if (out) *out = resp.substr(hdr + 4);
++	return code;
++}
+diff --git a/support/netplay/http_req.h b/support/netplay/http_req.h
+new file mode 100644
+index 0000000..36224c7
+--- /dev/null
++++ b/support/netplay/http_req.h
+@@ -0,0 +1,21 @@
++// A small HTTP/1.0 client for Main's own threads (the Satellaview broadcast,
++// high scores): one request, waits in 200 ms steps that ask stop(), so a game
++// or core change on the main thread is never held up by a slow server.
++#ifndef HTTP_REQ_H
++#define HTTP_REQ_H
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <string>
++
++// The status code (200, 304, 404, ...), or -1 when the server did not answer
++// (or stop() said so, or the answer was larger than limit). body: the request
++// body for a POST (ctype its Content-Type); out: the answer's body.
++int http_request(const std::string &host, uint16_t port, const char *method, const std::string &path,
++                 const std::string &body, const char *ctype, std::string *out, size_t limit,
++                 const std::function<bool()> &stop);
++
++std::string http_url_enc(const std::string &in);
++
++#endif
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 082a18f..e1c8c6b 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -48,6 +48,7 @@
+ #include "../neogeo/neogeo_loader.h"
+ #include "../../fpga_io.h"
+ 
++#include "score.h"
+ #include "netplay.h"
+ #include "ne2000.h"
+ #include "eth_link.h"
+@@ -2738,6 +2739,17 @@ void netplay_note_file(const char *name, unsigned char index, char opensave)
+ 			return;
+ 		}
+ 	}
++	// High scores (score.cpp, ROADMAP 6F): a NES or SNES game in the game slot
++	if ((index & 0x3F) == 1 && (netplay_system() == SYS_NES || netplay_system() == SYS_SNES))
++	{
++		Config c;
++		load_config(&c);
++		uint8_t d[16];
++		char h[128] = {};
++		uint16_t port = c.port;
++		if (c.server[0]) split_hostport(c.server, c.port, h, sizeof(h), &port);
++		if (h[0] && md5_file(name, d, nullptr, 0)) score_start(d, h, port, c.key, c.name);
++	}
+ 	if (!core_armed || netplay_system() != core_sys) return;
+ 	// Only the game slot (OSD index 1) starts a session. NES: index 0 is
+ 	// boot0.rom, 2 the FDS BIOS, 3 a custom palette. SNES: 4 is an SPC file.
+@@ -3026,6 +3038,7 @@ void netplay_start(void)
+ void netplay_stop(void)
+ {
+ 	ne2000_stop();
++	score_stop();
+ 	core_armed = false;
+ 	gb_boot.clear();                    // the next core starts without them
+ 	arc_xml.clear();
+@@ -3040,6 +3053,7 @@ void netplay_stop(void)
+ void netplay_poll(void)
+ {
+ 	ne2000_poll();
++	score_poll();
+ 	// The main menu keeps the arcade rooms in _Arcade/_Netplay up to date
+ 	// (SPEC.md 12.5), so a player sees them before loading any MRA. Loading
+ 	// one stops it (netplay_stop() on the core change; the folder stays).
+diff --git a/support/netplay/score.cpp b/support/netplay/score.cpp
+new file mode 100644
+index 0000000..dfbdb8c
+--- /dev/null
++++ b/support/netplay/score.cpp
+@@ -0,0 +1,162 @@
++// High scores on the MiSTer (ROADMAP 6F, SPEC 16.5).
++//
++// When a NES or SNES game loads in a netplay core and netplay.ini has a
++// server, a thread asks the server for the game's description (GET
++// /scoredef?key=&md5=). The main thread then names the description's RAM
++// addresses to the core's score watch (SCORE_SET, rtl/score_watch.sv), reads
++// the slots every 100 ms (SCORE_GET), and ScoreTracker (score_logic.cpp)
++// decides when a score is due; the thread posts it (POST /score). SPI only on
++// the main thread; the thread touches only its socket and this file's state.
++#include "score.h"
++#include "score_logic.h"
++#include "http_req.h"
++
++#include <stdio.h>
++#include <time.h>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
++#include "../../spi.h"
++#include "../../user_io.h"
++
++#define SCORE_SET 0x52
++#define SCORE_GET 0x53
++
++static std::thread worker;
++static std::mutex mtx;
++static std::condition_variable cv;
++static bool quit;
++static std::string s_host, s_key, s_name, s_md5;
++static uint16_t s_port;
++static bool def_ready, configured;
++static ScoreDef def;
++static ScoreTracker *tracker;
++static std::deque<int64_t> to_post;
++static uint64_t next_poll;
++
++static uint64_t now_ms()
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000;
++}
++
++static bool stopping()
++{
++	std::lock_guard<std::mutex> g(mtx);
++	return quit;
++}
++
++static void run()
++{
++	std::string body;
++	std::string q = "?key=" + http_url_enc(s_key.empty() ? "-" : s_key);
++	int code = http_request(s_host, s_port, "GET", "/scoredef" + q + "&md5=" + s_md5, "", nullptr, &body, 8192, stopping);
++	if (code != 200)
++	{
++		if (code != 404 && code != -1) printf("Score: the server answered %d for the description\n", code);
++		return;   // 404: no description for this game; -1: no server
++	}
++	ScoreDef d;
++	std::string why;
++	if (!score_parse(body, &d, &why)) { printf("Score: the description is not usable (%s)\n", why.c_str()); return; }
++	{
++		std::lock_guard<std::mutex> g(mtx);
++		def = d;
++		def_ready = true;
++	}
++	printf("Score: watching %s\n", d.game.c_str());
++	while (true)
++	{
++		int64_t s;
++		{
++			std::unique_lock<std::mutex> lk(mtx);
++			cv.wait(lk, [] { return quit || !to_post.empty(); });
++			if (quit) return;
++			s = to_post.front();
++			to_post.pop_front();
++		}
++		std::string form = "md5=" + s_md5 + "&name=" + http_url_enc(s_name) + "&score=" + std::to_string(s);
++		code = http_request(s_host, s_port, "POST", "/score" + q, form, "application/x-www-form-urlencoded", &body, 4096, stopping);
++		printf("Score: %s %lld sent (%d)\n", d.game.c_str(), (long long)s, code);
++	}
++}
++
++void score_stop(void)
++{
++	{
++		std::lock_guard<std::mutex> g(mtx);
++		quit = true;
++	}
++	cv.notify_all();
++	if (worker.joinable()) worker.join();
++	delete tracker;
++	tracker = nullptr;
++	def_ready = configured = false;
++	to_post.clear();
++}
++
++void score_start(const uint8_t md5[16], const std::string &host, uint16_t port, const std::string &key, const std::string &name)
++{
++	score_stop();
++	if (host.empty()) return;
++	char hex[33];
++	for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", md5[i]);
++	s_md5 = hex;
++	s_host = host;
++	s_port = port;
++	s_key = key;
++	s_name = name;
++	quit = false;
++	worker = std::thread(run);
++}
++
++static void set_slot(int i, bool on, uint32_t addr)
++{
++	spi_uio_cmd_cont(SCORE_SET);
++	spi_w((on ? 0x8000 : 0) | (i & 7));
++	spi_w(addr & 0xFFFF);
++	spi_w((addr >> 16) & 0xFFFF);   // SNES: address bit 16 (the NES core ignores this word)
++	DisableIO();
++}
++
++void score_poll(void)
++{
++	if (!configured)
++	{
++		ScoreDef d;
++		{
++			std::lock_guard<std::mutex> g(mtx);
++			if (!def_ready) return;
++			d = def;
++		}
++		std::vector<uint32_t> slots = d.slots();
++		for (int i = 0; i < 8; i++) set_slot(i, i < (int)slots.size(), i < (int)slots.size() ? slots[i] : 0);
++		tracker = new ScoreTracker(d);
++		configured = true;
++		next_poll = 0;
++	}
++	uint64_t now = now_ms();
++	if (now < next_poll) return;
++	next_poll = now + 100;
++	std::vector<uint8_t> values(8), counts(8);
++	spi_uio_cmd_cont(SCORE_GET);
++	for (int i = 0; i < 8; i++)
++	{
++		uint16_t w = spi_w(0);
++		values[i] = w & 0xFF;
++		counts[i] = w >> 8;
++	}
++	DisableIO();
++	int64_t s = tracker->poll(now, values, counts);
++	if (s > 0)
++	{
++		{
++			std::lock_guard<std::mutex> g(mtx);
++			to_post.push_back(s);
++		}
++		cv.notify_all();
++	}
++}
+diff --git a/support/netplay/score.h b/support/netplay/score.h
+new file mode 100644
+index 0000000..c4c9b5e
+--- /dev/null
++++ b/support/netplay/score.h
+@@ -0,0 +1,14 @@
++// High scores on the MiSTer (ROADMAP 6F): see score.cpp.
++#ifndef SCORE_H
++#define SCORE_H
++
++#include <cstdint>
++#include <string>
++
++// main thread: a NES or SNES game (OSD slot 1) was loaded in a netplay core;
++// md5 of the file, and the server, port, key and player name from netplay.ini
++void score_start(const uint8_t md5[16], const std::string &host, uint16_t port, const std::string &key, const std::string &name);
++void score_poll(void);   // main thread, every main loop
++void score_stop(void);   // main thread: core change or another game
++
++#endif
+diff --git a/support/netplay/score_logic.cpp b/support/netplay/score_logic.cpp
+new file mode 100644
+index 0000000..7fe68c6
+--- /dev/null
++++ b/support/netplay/score_logic.cpp
+@@ -0,0 +1,142 @@
++// High scores: the description and the arithmetic; see score_logic.h.
++#include "score_logic.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <strings.h>
++
++std::vector<uint32_t> ScoreDef::slots() const
++{
++	std::vector<uint32_t> s = addr;
++	if (has_active) s.push_back(active_addr);
++	return s;
++}
++
++static std::string trim(const std::string &s)
++{
++	size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
++	return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
++}
++
++bool score_parse(const std::string &text, ScoreDef *out, std::string *why)
++{
++	ScoreDef d;
++	size_t pos = 0;
++	while (pos < text.size())
++	{
++		size_t end = text.find('\n', pos);
++		if (end == std::string::npos) end = text.size();
++		std::string line = text.substr(pos, end - pos);
++		pos = end + 1;
++		size_t c = line.find_first_of(";#");
++		if (c != std::string::npos) line = line.substr(0, c);
++		size_t eq = line.find('=');
++		if (eq == std::string::npos) continue;
++		std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
++		if (!strcasecmp(k.c_str(), "game")) d.game = v;
++		else if (!strcasecmp(k.c_str(), "addr"))
++		{
++			size_t p = 0;
++			while (p <= v.size())
++			{
++				size_t q = v.find(',', p);
++				if (q == std::string::npos) q = v.size();
++				std::string a = trim(v.substr(p, q - p));
++				char *e = nullptr;
++				unsigned long n = strtoul(a.c_str(), &e, 0);
++				if (a.empty() || *e || n > 0xFFFFFF) { *why = "addr: " + a; return false; }
++				d.addr.push_back((uint32_t)n);
++				p = q + 1;
++			}
++		}
++		else if (!strcasecmp(k.c_str(), "format"))
++		{
++			if (!strcasecmp(v.c_str(), "digits")) d.format = ScoreDef::DIGITS;
++			else if (!strcasecmp(v.c_str(), "bcd")) d.format = ScoreDef::BCD;
++			else if (!strcasecmp(v.c_str(), "le")) d.format = ScoreDef::LE;
++			else if (!strcasecmp(v.c_str(), "be")) d.format = ScoreDef::BE;
++			else { *why = "format: " + v; return false; }
++		}
++		else if (!strcasecmp(k.c_str(), "digitbase")) d.digitbase = (int)strtol(v.c_str(), nullptr, 0);
++		else if (!strcasecmp(k.c_str(), "multiply")) d.multiply = strtoll(v.c_str(), nullptr, 10);
++		else if (!strcasecmp(k.c_str(), "max")) d.max = strtoll(v.c_str(), nullptr, 10);
++		else if (!strcasecmp(k.c_str(), "active"))
++		{
++			size_t e2 = v.find("==");
++			if (e2 == std::string::npos) { *why = "active: " + v; return false; }
++			d.active_addr = (uint32_t)strtoul(trim(v.substr(0, e2)).c_str(), nullptr, 0);
++			d.active_val = (uint8_t)strtoul(trim(v.substr(e2 + 2)).c_str(), nullptr, 0);
++			d.has_active = true;
++		}
++	}
++	if (d.game.empty()) { *why = "no game="; return false; }
++	if (d.addr.empty() || d.slots().size() > 8) { *why = "addr: 1 to 8 slots in all"; return false; }
++	if ((d.format == ScoreDef::LE || d.format == ScoreDef::BE) && d.addr.size() > 7) { *why = "le/be: at most 7 bytes"; return false; }
++	if (d.multiply < 1 || d.max < 1) { *why = "multiply and max must be at least 1"; return false; }
++	*out = d;
++	return true;
++}
++
++int64_t score_value(const ScoreDef &d, const std::vector<uint8_t> &b)
++{
++	if (b.size() < d.addr.size()) return -1;
++	int64_t v = 0;
++	size_t n = d.addr.size();
++	switch (d.format)
++	{
++	case ScoreDef::DIGITS:
++		for (size_t i = 0; i < n; i++)
++		{
++			int dg = (int)b[i] - d.digitbase;
++			if (dg < 0 || dg > 9) return -1;
++			v = v * 10 + dg;
++		}
++		break;
++	case ScoreDef::BCD:
++		for (size_t i = 0; i < n; i++)
++		{
++			if ((b[i] >> 4) > 9 || (b[i] & 15) > 9) return -1;
++			v = v * 100 + (b[i] >> 4) * 10 + (b[i] & 15);
++		}
++		break;
++	case ScoreDef::BE:
++		for (size_t i = 0; i < n; i++) v = (v << 8) | b[i];
++		break;
++	case ScoreDef::LE:
++		for (size_t i = n; i-- > 0; ) v = (v << 8) | b[i];
++		break;
++	}
++	return v * d.multiply;
++}
++
++int64_t ScoreTracker::poll(uint64_t now_ms, const std::vector<uint8_t> &values, const std::vector<uint8_t> &counts)
++{
++	size_t n = def.slots().size();
++	if (values.size() < n || counts.size() < n) return -1;
++	if (last_counts.size() != n)
++	{
++		// the first look: a slot already written since SCORE_SET counts as a write
++		last_counts.assign(counts.begin(), counts.begin() + n);
++		written.assign(n, false);
++		for (size_t i = 0; i < n; i++)
++			if (counts[i]) { written[i] = true; changed_at = now_ms; pending = true; }
++	}
++	for (size_t i = 0; i < n; i++)
++	{
++		if (counts[i] != last_counts[i])
++		{
++			last_counts[i] = counts[i];
++			written[i] = true;
++			changed_at = now_ms;
++			pending = true;
++		}
++	}
++	if (!pending || now_ms - changed_at < SETTLE_MS) return -1;
++	pending = false;
++	for (size_t i = 0; i < def.addr.size(); i++) if (!written[i]) return -1;
++	if (def.has_active && values[def.addr.size()] != def.active_val) return -1;
++	int64_t s = score_value(def, values);
++	if (s <= 0 || s > def.max || s <= sent) return -1;
++	sent = s;
++	return s;
++}
+diff --git a/support/netplay/score_logic.h b/support/netplay/score_logic.h
+new file mode 100644
+index 0000000..c5427a3
+--- /dev/null
++++ b/support/netplay/score_logic.h
+@@ -0,0 +1,59 @@
++// High scores (ROADMAP 6F): the game's description from the server and the
++// arithmetic from watched RAM bytes to a score. Pure logic, no I/O, so it
++// builds in the x86 tests (score.cpp does the SPI and the network).
++//
++// Description (the server's /scoredef, server/scores.go):
++//   addr=0x0531,0x0532      up to 8 RAM addresses, most significant first
++//   format=digits           digits (one digit per byte), bcd, le, be
++//   digitbase=0             digits: the byte for digit 0 (games that keep tile numbers)
++//   multiply=10             the score is the value times this
++//   max=9999990             anything above is not sent
++//   active=0x0040==0x01     optional: only while this address holds this value
++//                           (one more watch slot; keeps the attract mode out)
++#ifndef SCORE_LOGIC_H
++#define SCORE_LOGIC_H
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++struct ScoreDef {
++	std::string game;
++	std::vector<uint32_t> addr;
++	enum Format { DIGITS, BCD, LE, BE } format = DIGITS;
++	int digitbase = 0;
++	int64_t multiply = 1, max = 0;
++	bool has_active = false;
++	uint32_t active_addr = 0;
++	uint8_t active_val = 0;
++	std::vector<uint32_t> slots() const;   // the watch slots: addr, then active_addr
++};
++
++// false (and why) for a description Main cannot use
++bool score_parse(const std::string &text, ScoreDef *d, std::string *why);
++
++// the score from the watched bytes (in slot order), -1 when a byte is not a
++// valid digit for the format
++int64_t score_value(const ScoreDef &d, const std::vector<uint8_t> &bytes);
++
++// When to send: a change in any slot's count starts a 2 s wait; when nothing
++// changed for that long, every slot has been written at least once, the
++// active condition holds and the score is above the best sent this game, it
++// is due.
++class ScoreTracker {
++public:
++	explicit ScoreTracker(const ScoreDef &d) : def(d) {}
++	// returns the score to send now, or -1
++	int64_t poll(uint64_t now_ms, const std::vector<uint8_t> &values, const std::vector<uint8_t> &counts);
++	int64_t best() const { return sent; }
++	static const uint64_t SETTLE_MS = 2000;
++private:
++	ScoreDef def;
++	std::vector<uint8_t> last_counts;
++	std::vector<bool> written;
++	uint64_t changed_at = 0;
++	bool pending = false;
++	int64_t sent = 0;
++};
++
++#endif
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 31e7caa..5e33912 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -8,10 +8,11 @@ ENGINE   := ../netplay_proto.cpp ../netplay_session.cpp
+ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
+ 
+ .PHONY: test clean
+-test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net udp_harness
++test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_score udp_harness
+ 	./test_netplay
+ 	./test_bsx_feed
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_net
++	NP_BSX_SERVER=$(BSX_SERVER) ./test_score
+ 	./test_ne2000
+ 	./test_eth_link
+ 	./test_rfu
+@@ -79,8 +80,11 @@ test_bsx_feed: test_bsx_feed.cpp ../../snes/bsx_feed.cpp ../../snes/bsx_feed.h
+ 
+ # the server's Satellaview broadcast (SPEC 16.5); BSX_SERVER: a netplay-server with GET /bsx
+ BSX_SERVER ?= $(abspath ../../../../server/build/netplay-server-linux-amd64)
+-test_bsx_net: test_bsx_net.cpp ../../snes/bsx_net.cpp ../../snes/bsx_net.h
+-	$(CXX) $(CXXFLAGS) -o $@ test_bsx_net.cpp ../../snes/bsx_net.cpp -lpthread
++test_score: test_score.cpp ../score_logic.cpp ../score_logic.h ../http_req.cpp ../http_req.h
++	$(CXX) $(CXXFLAGS) -o $@ test_score.cpp ../score_logic.cpp ../http_req.cpp -lpthread
++
++test_bsx_net: test_bsx_net.cpp ../../snes/bsx_net.cpp ../../snes/bsx_net.h ../http_req.cpp ../http_req.h
++	$(CXX) $(CXXFLAGS) -o $@ test_bsx_net.cpp ../../snes/bsx_net.cpp ../http_req.cpp -lpthread
+ 
+ test_ne2000: test_ne2000.cpp ../ne2000.cpp ../ne2000.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_ne2000.cpp
+@@ -100,9 +104,10 @@ md5.o: $(ROOT)/lib/md5/md5.c
+ 	$(CC) -O1 -g -fsanitize=address,undefined -c -o $@ $<
+ 
+ RFU := ../rfu.cpp ../rfu_mailbox.cpp ../rfu_link.cpp ../eth_link.cpp
+-udp_harness: $(ENGINE) $(RFU) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS) md5.o
++SCORE := ../score.cpp ../score_logic.cpp ../http_req.cpp
++udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS) md5.o
+ 	$(CXX) $(CXXFLAGS) -Wno-psabi -D_FILE_OFFSET_BITS=64 -I$(ROOT) -I$(ROOT)/lib/md5 \
+-	  -o $@ $(ENGINE) $(RFU) ../netplay.cpp udp_harness.cpp md5.o -lpthread
++	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp udp_harness.cpp md5.o -lpthread
+ 
+ clean:
+-	rm -f test_bsx_feed test_bsx_net test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o
++	rm -f test_bsx_feed test_bsx_net test_score test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o
+diff --git a/support/netplay/test/test_score.cpp b/support/netplay/test/test_score.cpp
+new file mode 100644
+index 0000000..b1cc32a
+--- /dev/null
++++ b/support/netplay/test/test_score.cpp
+@@ -0,0 +1,171 @@
++// T3h (SPEC 16.6): high scores in Main. score_logic.cpp (the description, the
++// arithmetic, when a score is due) and, with NP_BSX_SERVER (a netplay-server
++// with /scoredef and /score), the requests score.cpp makes, against the real
++// server: the description comes back for the game's md5, a posted score lands
++// in the server's list, and a score above the description's max is refused.
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <chrono>
++#include <fstream>
++#include <sstream>
++#include <thread>
++#include "../score_logic.h"
++#include "../http_req.h"
++
++static int checks, failed;
++static void check(bool ok, const char *what)
++{
++	checks++;
++	if (!ok) { failed++; printf("FAIL %s\n", what); }
++}
++
++static const char *DEF =
++	"game=Test Game\ncore=NES\nmd5=00112233445566778899aabbccddeeff\n"
++	"addr=0x0010, 0x0011,0x0012\nformat=digits\ndigitbase=0x30\nmultiply=10\nmax=9000\n";
++
++static void test_parse()
++{
++	ScoreDef d;
++	std::string why;
++	check(score_parse(DEF, &d, &why) && d.game == "Test Game" && d.addr.size() == 3 && d.addr[2] == 0x12 &&
++	      d.format == ScoreDef::DIGITS && d.digitbase == 0x30 && d.multiply == 10 && d.max == 9000 && !d.has_active, "parse: a description");
++	ScoreDef a;
++	check(score_parse(std::string(DEF) + "active=0x0040==0x01\n", &a, &why) && a.has_active && a.active_addr == 0x40 &&
++	      a.active_val == 1 && a.slots().size() == 4 && a.slots()[3] == 0x40, "parse: active");
++	const char *bad[] = {
++		"addr=0x10\nformat=bcd\nmax=10\n",                                   // no game
++		"game=x\nformat=bcd\nmax=10\n",                                      // no addr
++		"game=x\naddr=0x10,zz\nformat=bcd\nmax=10\n",                        // bad addr
++		"game=x\naddr=1,2,3,4,5,6,7,8,9\nformat=digits\nmax=10\n",           // too many
++		"game=x\naddr=1,2,3,4,5,6,7,8\nformat=digits\nmax=10\nactive=9==1\n", // 9 slots with active
++		"game=x\naddr=0x10\nformat=float\nmax=10\n",
++		"game=x\naddr=0x10\nformat=bcd\nmax=0\n",
++		"game=x\naddr=0x10\nformat=bcd\nmax=10\nactive=0x40\n",
++	};
++	for (const char *b : bad) check(!score_parse(b, &d, &why), b);
++}
++
++static void test_value()
++{
++	ScoreDef d;
++	std::string why;
++	score_parse(DEF, &d, &why);
++	check(score_value(d, {0x31, 0x32, 0x33}) == 1230, "digits with digitbase");
++	check(score_value(d, {0x31, 0x3A, 0x33}) == -1, "digits: not a digit");
++	check(score_value(d, {0x31, 0x32}) == -1, "digits: too few bytes");
++	ScoreDef b; score_parse("game=x\naddr=1,2\nformat=bcd\nmultiply=1\nmax=9999\n", &b, &why);
++	check(score_value(b, {0x12, 0x34}) == 1234, "bcd");
++	check(score_value(b, {0x1A, 0x34}) == -1, "bcd: not a digit");
++	ScoreDef le; score_parse("game=x\naddr=1,2,3\nformat=le\nmultiply=10\nmax=99999999\n", &le, &why);
++	check(score_value(le, {0x34, 0x12, 0x00}) == 0x1234 * 10, "le (SMW keeps score/10 like this)");
++	ScoreDef be; score_parse("game=x\naddr=1,2\nformat=be\nmax=99999\n", &be, &why);
++	check(score_value(be, {0x12, 0x34}) == 0x1234, "be");
++}
++
++static void test_tracker()
++{
++	ScoreDef d;
++	std::string why;
++	score_parse(DEF, &d, &why);
++	ScoreTracker t(d);
++	uint64_t ms = 1000;
++	auto step = [&](std::vector<uint8_t> v, std::vector<uint8_t> c) { int64_t r = t.poll(ms, v, c); ms += 100; return r; };
++	check(step({0x30, 0x30, 0x30}, {0, 0, 0}) == -1, "tracker: nothing written");
++	check(step({0x30, 0x30, 0x35}, {0, 0, 1}) == -1, "tracker: a write starts the wait");
++	ms += 2500;
++	check(step({0x30, 0x30, 0x35}, {0, 0, 1}) == -1, "tracker: not every digit written yet");
++	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == -1, "tracker: writes, wait again");
++	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == -1, "tracker: 100 ms later still waiting");
++	ms += 2000;
++	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == 150, "tracker: settled, 150 due");
++	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == -1, "tracker: not twice");
++	step({0x30, 0x31, 0x30}, {1, 1, 2});
++	ms += 2100;
++	check(step({0x30, 0x31, 0x30}, {1, 1, 2}) == -1, "tracker: lower than sent, not sent");
++	step({0x31, 0x30, 0x30}, {2, 2, 3});
++	ms += 2100;
++	check(step({0x31, 0x30, 0x30}, {2, 2, 3}) == 1000 && t.best() == 1000, "tracker: higher, sent");
++	step({0x39, 0x39, 0x39}, {3, 3, 4});
++	ms += 2100;
++	check(step({0x39, 0x39, 0x39}, {3, 3, 4}) == -1, "tracker: above max (9000)");
++
++	ScoreDef a;
++	score_parse(std::string(DEF) + "active=0x0040==0x01\n", &a, &why);
++	ScoreTracker ta(a);
++	ms = 1000;
++	ta.poll(ms, {0x30, 0x32, 0x30, 0x00}, {1, 1, 1, 1});
++	check(ta.poll(ms + 2500, {0x30, 0x32, 0x30, 0x00}, {1, 1, 1, 1}) == -1, "tracker: active condition false (attract mode)");
++	ta.poll(ms + 2600, {0x30, 0x32, 0x30, 0x01}, {1, 1, 1, 2});
++	check(ta.poll(ms + 5000, {0x30, 0x32, 0x30, 0x01}, {1, 1, 1, 2}) == 200, "tracker: active condition true");
++}
++
++static int run_server(const char *bin, const std::string &ini)
++{
++	pid_t pid = fork();
++	if (pid == 0)
++	{
++		if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) _exit(126);
++		execl(bin, bin, "-config", ini.c_str(), (char *)nullptr);
++		_exit(127);
++	}
++	return pid;
++}
++
++static void test_server(const char *bin)
++{
++	char tmpl[] = "/tmp/test_score.XXXXXX";
++	std::string dir = mkdtemp(tmpl);
++	std::ofstream(dir + "/netplay-server.ini") << "port=47873\nkey=k3y\n";
++	mkdir((dir + "/bsx").c_str(), 0755);
++	mkdir((dir + "/bsx/scores").c_str(), 0755);
++	std::ofstream(dir + "/bsx/scores/test.ini") << DEF;
++	pid_t srv = run_server(bin, dir + "/netplay-server.ini");
++	std::this_thread::sleep_for(std::chrono::milliseconds(500));
++	auto never = [] { return false; };
++	std::string body;
++	int code = http_request("127.0.0.1", 47873, "GET", "/scoredef?key=k3y&md5=00112233445566778899aabbccddeeff", "", nullptr, &body, 8192, never);
++	if (code == 404 && body.find("not found") != std::string::npos && body.find("description") == std::string::npos)
++	{
++		printf("SKIP server part: %s has no /scoredef (a server without high scores)\n", bin);
++	}
++	else
++	{
++		ScoreDef d;
++		std::string why;
++		check(code == 200 && score_parse(body, &d, &why) && d.game == "Test Game", "server: the description for the md5");
++		check(http_request("127.0.0.1", 47873, "GET", "/scoredef?key=k3y&md5=ffff", "", nullptr, &body, 8192, never) == 404, "server: no description, 404");
++		code = http_request("127.0.0.1", 47873, "POST", "/score?key=k3y", "md5=00112233445566778899aabbccddeeff&name=Alex&score=1230",
++		                    "application/x-www-form-urlencoded", &body, 4096, never);
++		check(code == 200 && body.find("record=true") != std::string::npos, "server: a score lands, the first is the record");
++		std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++		code = http_request("127.0.0.1", 47873, "POST", "/score?key=k3y", "md5=00112233445566778899aabbccddeeff&name=Alex&score=99999",
++		                    "application/x-www-form-urlencoded", &body, 4096, never);
++		check(code == 400, "server: above max refused");
++		std::ifstream f(dir + "/bsx/scores.json");
++		std::stringstream ss;
++		ss << f.rdbuf();
++		check(ss.str().find("\"Alex\"") != std::string::npos && ss.str().find("1230") != std::string::npos, "server: scores.json has it");
++	}
++	kill(srv, SIGTERM);
++	waitpid(srv, nullptr, 0);
++	std::string rm = "rm -rf '" + dir + "'";
++	if (system(rm.c_str())) {}
++}
++
++int main()
++{
++	test_parse();
++	test_value();
++	test_tracker();
++	const char *srv = getenv("NP_BSX_SERVER");
++	struct stat sb;
++	if (srv && !stat(srv, &sb)) test_server(srv);
++	else printf("SKIP server part: NP_BSX_SERVER not set or missing\n");
++	printf("%s test_score: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
++	return failed ? 1 : 0;
++}
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 59d4fab..25bbe01 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -1,14 +1,9 @@
+ // Satellaview broadcast from the netplay server: see bsx_net.h.
+ #include "bsx_net.h"
++#include "../netplay/http_req.h"
+ 
+-#include <ctype.h>
+-#include <errno.h>
+-#include <netdb.h>
+-#include <poll.h>
+ #include <stdio.h>
+ #include <string.h>
+-#include <sys/socket.h>
+-#include <unistd.h>
+ #include <chrono>
+ 
+ static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+@@ -39,19 +34,8 @@ bool bsx_parse(const std::string &body, uint32_t *version, BsxFiles *out)
+ 	return true;
+ }
+ 
+-static std::string url_enc(const std::string &in)
+-{
+-	std::string out;
+-	for (unsigned char c : in)
+-	{
+-		if (isalnum(c) || strchr("-_.~", c)) out += (char)c;
+-		else { char h[4]; snprintf(h, sizeof(h), "%%%02X", c); out += h; }
+-	}
+-	return out;
+-}
+-
+ BsxNet::BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms)
+-	: host(host), path_key("/bsx?key=" + url_enc(key.empty() ? "-" : key)), port(port), interval_ms(interval_ms)
++	: host(host), path_key("/bsx?key=" + http_url_enc(key.empty() ? "-" : key)), port(port), interval_ms(interval_ms)
+ {
+ 	thr = std::thread([this] { run(); });
+ }
+@@ -93,69 +77,10 @@ bool BsxNet::stopping()
+ 	return quit;
+ }
+ 
+-// Waits for fd in 200 ms steps that check quit: the destructor (a game or core
+-// change on the main thread) is never held up by a slow server.
+-static bool wait_fd(int fd, short ev, int ms, BsxNet *net, bool (BsxNet::*stop)())
+-{
+-	for (int t = 0; t < ms; t += 200)
+-	{
+-		if ((net->*stop)()) return false;
+-		pollfd pf { fd, ev, 0 };
+-		int r = poll(&pf, 1, 200);
+-		if (r > 0) return true;
+-		if (r < 0 && errno != EINTR) return false;
+-	}
+-	return false;
+-}
+-
+-// HTTP/1.0 GET: the status code (200, 304, ...), -1 if the server did not answer.
++// HTTP GET through http_req.cpp: the status code, -1 if the server did not answer.
+ int BsxNet::get(const std::string &path, std::string *body)
+ {
+-	addrinfo hints {}, *res = nullptr;
+-	hints.ai_family = AF_INET;
+-	hints.ai_socktype = SOCK_STREAM;
+-	char ps[8];
+-	snprintf(ps, sizeof(ps), "%u", port);
+-	if (getaddrinfo(host.c_str(), ps, &hints, &res) || !res) return -1;
+-	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+-	bool ok = fd >= 0;
+-	if (ok && connect(fd, res->ai_addr, res->ai_addrlen) < 0)
+-	{
+-		int err = 0;
+-		socklen_t el = sizeof(err);
+-		ok = errno == EINPROGRESS && wait_fd(fd, POLLOUT, 3000, this, &BsxNet::stopping)
+-		  && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) && !err;
+-	}
+-	freeaddrinfo(res);
+-	std::string req = "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
+-	for (size_t sent = 0; ok && sent < req.size(); )
+-	{
+-		ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+-		if (n > 0) sent += (size_t)n;
+-		else if (n < 0 && errno == EAGAIN) ok = wait_fd(fd, POLLOUT, 5000, this, &BsxNet::stopping);
+-		else ok = false;
+-	}
+-	std::string resp;
+-	char buf[4096];
+-	while (ok)
+-	{
+-		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+-		if (n == 0) break;
+-		if (n < 0)
+-		{
+-			if (errno == EAGAIN || errno == EWOULDBLOCK) { ok = wait_fd(fd, POLLIN, 5000, this, &BsxNet::stopping); continue; }
+-			ok = false;
+-			break;
+-		}
+-		if (resp.size() + n > BODY_MAX) { ok = false; break; }
+-		resp.append(buf, n);
+-	}
+-	if (fd >= 0) close(fd);
+-	size_t hdr = resp.find("\r\n\r\n");
+-	int code = 0;
+-	if (!ok || hdr == std::string::npos || sscanf(resp.c_str(), "HTTP/1.%*d %d", &code) != 1) return -1;
+-	*body = resp.substr(hdr + 4);
+-	return code;
++	return http_request(host, port, "GET", path, "", nullptr, body, BODY_MAX, [this] { return stopping(); });
+ }
+ 
+ void BsxNet::run()
+-- 
+2.43.0
+

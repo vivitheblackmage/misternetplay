@@ -1,11 +1,11 @@
 From 6034decb5cc92e71f621f0cb78245d671ff60bd0 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sat, 14 Nov 2026 16:28:18 +0100
-Subject: [PATCH 43/46] netplay: Neo Geo (SYS_NEOGEO, SPEC 14.4): armed before
- the ROM set loads with a CTRL heartbeat, the core loaded again (path kept in
- DDR3) when the machine has run, ROM set and BIOS md5 in HELLO, Join takes the
- oldest room with the ROM set; T3n: fake core with the module's rules,
- direct/server/core reload, refused ROM set and BIOS
+Subject: [PATCH 043/106] netplay: Neo Geo (SYS_NEOGEO, SPEC 14.4): armed
+ before the ROM set loads with a CTRL heartbeat, the core loaded again (path
+ kept in DDR3) when the machine has run, ROM set and BIOS md5 in HELLO, Join
+ takes the oldest room with the ROM set; T3n: fake core with the module's
+ rules, direct/server/core reload, refused ROM set and BIOS
 ---
  support/neogeo/neogeo_loader.cpp      |   5 +
  support/netplay/netplay.cpp           | 250 +++++++++++++++++++++++++-

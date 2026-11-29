@@ -1,0 +1,27 @@
+From 00a7ddcaf8ab0af7f2c1c60350efc82b4d84b2ed Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 15:31:28 +0100
+Subject: [PATCH 055/106] netplay: "not the server's version of this game" only
+ for a session that starts (with Netplay Off a load only stops the one still
+ running)
+---
+ support/netplay/netplay.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 118fe99..c795fc9 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2862,7 +2862,8 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
+ 	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_GBA && core_sys != SYS_NEOGEO)    // arcade and Neo Geo games never come from the server; GBA: each its own game
+ 	{
+ 		std::lock_guard<std::mutex> g(cat_mtx);
+-		if (!catalog.empty() && (!catalog.count(md5_hex(li.rom_md5)) || !catalog.count(md5_hex(li.rom2_md5))))
++		// only for a session that starts: with Off this load just stops the one still running
++		if (mode != M_OFF && !catalog.empty() && (!catalog.count(md5_hex(li.rom_md5)) || !catalog.count(md5_hex(li.rom2_md5))))
+ 			post_message("Netplay: not the server's version of this game");
+ 	}
+ 	const char *dot = strrchr(name, '.');
+-- 
+2.43.0
+

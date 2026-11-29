@@ -1,0 +1,60 @@
+From f2e24b2a86e37f64111dfff2cfd1c366667f60f4 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 16:18:58 +0100
+Subject: [PATCH 059/106] Satellaview: SPEC 16.4/16.6 references
+---
+ support/netplay/netplay.cpp           | 2 +-
+ support/netplay/netplay.h             | 2 +-
+ support/netplay/test/test_bsx_net.cpp | 2 +-
+ support/snes/bsx_net.h                | 2 +-
+ 4 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index efafc1c..082a18f 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -184,7 +184,7 @@ static void split_hostport(const char *in, uint16_t def, char *host, size_t cap,
+ 	if (c) { *c = 0; *port = (uint16_t)strtoul(c + 1, nullptr, 10); if (!*port) *port = def; }
+ }
+ 
+-// Satellaview (support/snes/bsx.cpp, SPEC 16.5): netplay.ini's bsx= and the
++// Satellaview (support/snes/bsx.cpp, SPEC 16.4): netplay.ini's bsx= and the
+ // server for it. Reads the file itself: netplay does not run for BS-X games.
+ int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key)
+ {
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index ef9aa07..8476be1 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -19,7 +19,7 @@ bool netplay_take_file(const char *name, unsigned char index);   // user_io_file
+ // the cart's configuration word); in between each piece of ROM as it goes to the
+ // core (index, offset in the index, data): the program and M1 make its identity
+ #include <stdint.h>
+-// Satellaview (SPEC 16.5): netplay.ini's bsx=: 0 off, 1 SatData on the SD card,
++// Satellaview (SPEC 16.4): netplay.ini's bsx=: 0 off, 1 SatData on the SD card,
+ // 2 the server's broadcast (host, port, key filled in)
+ #include <string>
+ int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key);
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 4ab8ecc..32c2597 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -1,4 +1,4 @@
+-// T3x (SPEC 16.7): Main's fetch of the server's Satellaview broadcast
++// T3x (SPEC 16.6): Main's fetch of the server's Satellaview broadcast
+ // (support/snes/bsx_net.cpp). bsx_parse against good and broken bodies; with
+ // NP_BSX_SERVER (a netplay-server binary) also against the real server: the
+ // files Main holds are the ones the server exports (-export-bsx), an unchanged
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index 9971453..09ad54f 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -1,4 +1,4 @@
+-// Satellaview broadcast from the netplay server (SPEC 16.5).
++// Satellaview broadcast from the netplay server (SPEC 16.4).
+ //
+ // BsxNet asks the server's GET /bsx?key=<key>&v=<version> on its own thread,
+ // every 30 s, and keeps the newest broadcast in memory: the same packet files
+-- 
+2.43.0
+

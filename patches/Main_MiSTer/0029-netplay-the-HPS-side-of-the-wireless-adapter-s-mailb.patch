@@ -1,8 +1,8 @@
 From 84d89d5da0f62d52f803f89eb9bb2e75b293410e Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 10 Nov 2026 19:22:09 +0100
-Subject: [PATCH 29/42] netplay: the HPS side of the wireless adapter's mailbox
- (rfu_mailbox.cpp)
+Subject: [PATCH 029/106] netplay: the HPS side of the wireless adapter's
+ mailbox (rfu_mailbox.cpp)
 ---
  support/netplay/rfu_mailbox.cpp | 93 +++++++++++++++++++++++++++++++++
  support/netplay/rfu_mailbox.h   | 36 +++++++++++++

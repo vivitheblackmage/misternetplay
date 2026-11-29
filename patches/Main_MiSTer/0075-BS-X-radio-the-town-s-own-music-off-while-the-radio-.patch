@@ -1,0 +1,64 @@
+From 243d5c6fab7a62c74e25f2491f616cb36a328d08 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 21:05:59 +0100
+Subject: [PATCH 075/106] BS-X radio: the town's own music off while the radio
+ plays (Main's copy of the town status: effects only, the town id changed)
+---
+ support/snes/bsx.cpp | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 3a17165..a31720e 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -97,6 +97,19 @@ static bool is_bsx(const char *name)
+ }
+ 
+ static unsigned long radio_asked;   // GetTimer of the core's last sector request
++static bool radio_quiet;            // the radio plays: the town's own music is off (quiet_town)
++
++// quiet_town: the town status (channel $0123, packet 0) with the town's
++// music set to sound effects only (byte 7 bits 5-4 = 1) and the town id
++// changed (byte 1), so the BIOS reads it again; back as it was when the radio
++// stops (the server's id again). The directory id (byte 2) stays.
++static void quiet_town(std::vector<uint8_t> &out)
++{
++	const size_t at = 10;               // the packet's header
++	if (out.size() < at + 8) return;
++	out[at + 1] ^= 0x80;
++	out[at + 7] = (out[at + 7] & ~0x30) | 0x10;
++}
+ 
+ bool snes_bsx_radio_on() { return radio != nullptr; }
+ 
+@@ -240,6 +253,15 @@ static bool matchmaker(uint16_t ch)
+ 
+ void snes_bsx_poll()
+ {
++	// the town's music off while the radio plays (asked within 2 s)
++	{
++		bool q = radio && radio->station() && !CheckTimer(radio_asked + 2000);
++		if (q != radio_quiet) {
++			radio_quiet = q;
++			printf("BS-X radio: the town's music %s\n", q ? "off" : "on");
++			if (feed) feed->kick(0);
++		}
++	}
+ 	// the MSU-1 stopped asking (the viewer's X, another track): the stream ends
+ 	if (radio && radio->station() && CheckTimer(radio_asked + 10000)) {
+ 		printf("BS-X radio: off (%u sectors short)\n", radio->short_sectors());
+@@ -250,7 +272,10 @@ void snes_bsx_poll()
+ 		delete feed;
+ 		BsxNet *n = net;
+ 		feed = new BsxFeed([n](uint16_t lci, int i, std::vector<uint8_t> &out) {
+-			if (n->file(lci, i, out)) return true;
++			if (n->file(lci, i, out)) {
++				if (lci == 0x0123 && i == 0 && radio_quiet) quiet_town(out);
++				return true;
++			}
+ 			if (i == 0) n->want(lci);   // a program's fast channel: fetched now (BsxNet ignores others)
+ 			return false;
+ 		});
+-- 
+2.43.0
+

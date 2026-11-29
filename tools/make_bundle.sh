@@ -42,11 +42,17 @@ is new.
 1. THE MISTER (do this on both)
    Copy the contents of the folder "SD card" to the root of the SD card (where
    _Console is). None of your files is overwritten: the netplay cores are in
-   their own folder, _Netplay ("Netplay" in the main menu). Then: Scripts ->
-   netplay_on. From v0.6 or older, netplay_on also removes the old netplay
-   cores from _Console (game shortcuts started those instead of your normal
-   cores). More in "SD card/README-netplay.txt".
+   their own folder, _Netplay/_Cores ("Netplay > Cores" in the main menu).
+   Your netplay.ini is not replaced either: the settings come as
+   netplay.ini.example, and netplay_on makes netplay.ini from it when you
+   have none. Then: Scripts -> netplay_on. From an older version, netplay_on also moves
+   or removes the old netplay cores (game shortcuts started the ones in
+   _Console instead of your normal cores). More in "SD card/README-netplay.txt".
 
+   UPDATES: "SD card" has downloader_misternetplay.ini, so update_all also
+   brings the next netplay releases (new cores, MiSTer_online, the scripts;
+   never MiSTer, MiSTer.ini, netplay.ini or other cores). After an update,
+   Scripts -> netplay_on. Delete the file to update by hand instead.
 2a. WITHOUT A SERVER (one player forwards a port in the router)
    Host: forward UDP 7845 in the router. OSD in NES_netplay, SNES_netplay,
    GAMEBOY2P_netplay, GBA_netplay, NeoGeo_netplay or Bubble Bobble [netplay]:
@@ -81,9 +87,9 @@ same BIOS files in games/NeoGeo (uni-bios.rom or neo-epo.sp1, sfix.sfix,
 000-lo.lo), the same game and the same System Type, BIOS and Video Mode
 settings. More in "SD card/README-netplay.txt".
 
-AO486 (PC): Netplay -> ao486_netplay. Once, with the core closed: Scripts ->
-ao486_netplay_install (puts the network game menu on every DOS hard disk in
-games/AO486, and your DOS game shortcuts in Netplay -> DOS Games;
+AO486 (PC): Netplay -> Cores -> ao486_netplay. Once, with the core closed:
+Scripts -> ao486_netplay_install (puts the network game menu on every DOS hard
+disk in games/AO486, and your DOS game shortcuts in Netplay -> DOS Games;
 ao486_netplay_uninstall takes it off). Then start a game from Netplay -> DOS
 Games, OSD Hardware: Netplay -> Host
 on one MiSTer, Join on the others, OSD Reset, and press 1 (Online) at the

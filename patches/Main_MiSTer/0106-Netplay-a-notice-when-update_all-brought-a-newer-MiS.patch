@@ -1,0 +1,159 @@
+From 8c56adacc3e5f870795ba163d0b69f7995d92ab6 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 29 Nov 2026 20:33:40 +0100
+Subject: [PATCH 106/106] Netplay: a notice when update_all brought a newer
+ MiSTer_online
+
+With the release's downloader_misternetplay.ini on the SD card, update_all brings new netplay files; the netplay binary running as /media/fat/MiSTer is a copy, so once a start (where the netplay messages show) it is compared with MiSTer_online (the size, then the bytes) and the player is told to run Scripts > netplay_on. Nothing when another binary runs (main=) or there is no MiSTer_online. SPEC.md 1.2.
+---
+ support/netplay/netplay.cpp                | 20 ++++++++++++++
+ support/netplay/test/test_version_note.cpp | 32 +++++++++++++++++++++-
+ support/netplay/version_note.cpp           | 30 ++++++++++++++++++++
+ support/netplay/version_note.h             |  6 ++++
+ 4 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index c2b1e06..b1ec00d 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -3857,6 +3857,26 @@ void netplay_poll(void)
+ 	}
+ 	if (!thread_running && !core_armed) return;   // lobby messages come before any session
+ 
++	// update_all brought a newer MiSTer_online (SPEC.md 1.2, Updates): said
++	// once a start, where the messages show (the size first: cheap)
++	static bool online_checked = false;
++	if (!online_checked)
++	{
++		online_checked = true;
++		char self[1024];
++		ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
++		if (n > 0)
++		{
++			self[n] = 0;
++			std::string note = online_note(self, getRootDir());
++			if (!note.empty())
++			{
++				printf("%s\n", note.c_str());
++				post_message(note.c_str());
++			}
++		}
++	}
++
+ 	// ao486: the network card is in a room while Netplay is Host or Join and the
+ 	// card is on (SPEC.md 15.4); a change goes to the thread as a new rom_seq
+ 	if (core_armed && core_sys == SYS_AO486)
+diff --git a/support/netplay/test/test_version_note.cpp b/support/netplay/test/test_version_note.cpp
+index edf17cc..b74cddf 100644
+--- a/support/netplay/test/test_version_note.cpp
++++ b/support/netplay/test/test_version_note.cpp
+@@ -1,8 +1,17 @@
+-// T3: what a release MiSTer says of the server's version (SPEC.md 7, Version).
++// T3: what a release MiSTer says of the server's version (SPEC.md 7, Version),
++// and of a MiSTer_online update_all brought (SPEC.md 1.2, Updates).
+ #include <cstdio>
++#include <cstdlib>
+ #include <string>
++#include <unistd.h>
+ #include "../version_note.h"
+ 
++static void put(const std::string &path, const std::string &text)
++{
++	FILE *f = fopen(path.c_str(), "wb");
++	if (f) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
++}
++
+ static int fails = 0, checks = 0;
+ static void check(bool ok, const char *what)
+ {
+@@ -24,6 +33,27 @@ int main()
+ 	check(version_note("v0.8", 200, "netplay-server v0.8\x1b[2J release\n").find("does not say its version") != std::string::npos, "a version with control characters");
+ 	check(version_note("v0.8", 200, "netplay-server " + std::string(40, '9') + " release\n").find("does not say its version") != std::string::npos, "a version too long");
+ 	check(netplay_version && *netplay_version, "this Main's version");
++
++	// a fake /media/fat: the netplay binary running as MiSTer, update_all's MiSTer_online
++	char tmpl[] = "/tmp/test_online_XXXXXX";
++	const char *fat = mkdtemp(tmpl);
++	check(fat != nullptr, "a folder for the test");
++	std::string mister = std::string(fat) + "/MiSTer", online = std::string(fat) + "/MiSTer_online";
++	put(mister, "netplay main 1");
++	check(online_note(mister.c_str(), fat) == "", "no MiSTer_online: nothing");
++	put(online, "netplay main 1");
++	check(online_note(mister.c_str(), fat) == "", "the same binary: nothing");
++	put(online, "netplay main 2");
++	check(online_note(mister.c_str(), fat).find("netplay_on") != std::string::npos, "the same size, another binary: the notice");
++	put(online, "netplay main 2 and more");
++	check(online_note(mister.c_str(), fat).find("update_all brought a new version") != std::string::npos, "another size: the notice");
++	check(online_note(online.c_str(), fat) == "", "MiSTer_online itself running (main=): nothing");
++	check(online_note((std::string(fat) + "/MiSTer_satellaview").c_str(), fat) == "", "another binary running: nothing");
++	check(online_note(nullptr, fat) == "" && online_note(mister.c_str(), nullptr) == "", "no paths: nothing");
++	check(online_note(mister.c_str(), fat).size() < 96, "the notice fits the status line");
++	unlink(mister.c_str());
++	unlink(online.c_str());
++	rmdir(fat);
+ 	printf("%s test_version_note: %d checks, %d failed\n", fails ? "FAIL" : "PASS", checks, fails);
+ 	return fails ? 1 : 0;
+ }
+diff --git a/support/netplay/version_note.cpp b/support/netplay/version_note.cpp
+index 02ea2cf..ac87b23 100644
+--- a/support/netplay/version_note.cpp
++++ b/support/netplay/version_note.cpp
+@@ -1,6 +1,8 @@
+ #include "version_note.h"
+ #include <cctype>
++#include <cstdio>
+ #include <cstring>
++#include <sys/stat.h>
+ 
+ #ifndef NETPLAY_VERSION
+ #define NETPLAY_VERSION "dev"
+@@ -32,3 +34,31 @@ std::string version_note(const char *mine, int code, const std::string &body)
+ 	if (ver != mine) return "Netplay: server " + ver + ", this MiSTer " + mine + ": versions differ";
+ 	return "";
+ }
++
++// two files' contents differ (or one cannot be read)
++static bool files_differ(const std::string &a, const std::string &b)
++{
++	FILE *fa = fopen(a.c_str(), "rb"), *fb = fopen(b.c_str(), "rb");
++	bool differ = !fa || !fb;
++	static char ba[65536], bb[65536];
++	while (!differ)
++	{
++		size_t na = fread(ba, 1, sizeof(ba), fa), nb = fread(bb, 1, sizeof(bb), fb);
++		if (na != nb || memcmp(ba, bb, na)) differ = true;
++		else if (na == 0) break;
++	}
++	if (fa) fclose(fa);
++	if (fb) fclose(fb);
++	return differ;
++}
++
++std::string online_note(const char *self, const char *fat)
++{
++	if (!self || !fat) return "";
++	std::string mister = std::string(fat) + "/MiSTer", online = std::string(fat) + "/MiSTer_online";
++	if (mister != self) return "";
++	struct stat sm, so;
++	if (stat(mister.c_str(), &sm) != 0 || stat(online.c_str(), &so) != 0 || !S_ISREG(so.st_mode)) return "";
++	if (sm.st_size == so.st_size && !files_differ(mister, online)) return "";
++	return "Netplay: update_all brought a new version: run Scripts > netplay_on";
++}
+diff --git a/support/netplay/version_note.h b/support/netplay/version_note.h
+index 6d2b2d1..a51b5e0 100644
+--- a/support/netplay/version_note.h
++++ b/support/netplay/version_note.h
+@@ -10,4 +10,10 @@ extern const char *const netplay_version;   // this Main's ("dev" unless a relea
+ // /version: its code not 200), or of another version. code -1 (no answer):
+ // none here.
+ std::string version_note(const char *mine, int code, const std::string &body);
++
++// online_note (SPEC.md 1.2, Updates): the notice when update_all (downloader,
++// the release's database) brought a MiSTer_online other than the netplay
++// binary running as <fat>/MiSTer; "" otherwise (another binary runs, e.g.
++// through MiSTer.ini main=, or there is no MiSTer_online).
++std::string online_note(const char *self, const char *fat);
+ #endif
+-- 
+2.43.0
+

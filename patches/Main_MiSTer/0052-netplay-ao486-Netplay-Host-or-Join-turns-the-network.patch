@@ -1,7 +1,7 @@
 From e088d87f9476139016370ae7820d862286f17c5b Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Wed, 18 Nov 2026 22:18:01 +0100
-Subject: [PATCH 52/52] netplay: ao486 Netplay Host or Join turns the network
+Subject: [PATCH 052/106] netplay: ao486 Netplay Host or Join turns the network
  card on when Network is Off (one setting instead of two; only when the choice
  counts, Network turned off by hand stays off); T3e-u NP_AO486_NET_OFF
 ---

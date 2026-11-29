@@ -1,0 +1,174 @@
+From 548dc2da4cd53ee74c5743ec78f19d6dc8a21d69 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 19:09:11 +0100
+Subject: [PATCH 070/106] BS-X: a server game or another core's room from the
+ town: the core is started and its Main loads the game or joins once the lobby
+ has it
+---
+ support/netplay/netplay.cpp | 77 +++++++++++++++++++++++++++++++++++++
+ support/netplay/netplay.h   |  7 ++++
+ support/snes/bsx.cpp        | 30 ++++++++++++++-
+ 3 files changed, 112 insertions(+), 2 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 1bbffa4..93ed26f 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2310,6 +2310,82 @@ bool netplay_room_file(const std::string &room_id, std::string *path)
+ 	return false;
+ }
+ 
++bool netplay_server_game(const std::string &md5, std::string *path)
++{
++	if (games_dir.empty() || md5.empty()) return false;
++	std::lock_guard<std::mutex> g(cat_mtx);
++	auto it = srv_games.find(md5);
++	if (it == srv_games.end()) return false;
++	*path = games_dir + "/" + it->second;
++	struct stat st;
++	return !stat(path->c_str(), &st) && S_ISREG(st.st_mode);
++}
++
++static const char *BSX_GO = "/tmp/np_bsx_go";
++
++bool netplay_start_core(const std::string &core, const std::string &kind, const std::string &id)
++{
++	const char *prefix = !strcasecmp(core.c_str(), "NES") ? "NES_netplay_" :
++	                     !strcasecmp(core.c_str(), "SNES") ? "SNES_netplay_" : nullptr;
++	if (!prefix || (kind != "game" && kind != "room")) return false;
++	for (char c : id) if (!isalnum((unsigned char)c)) return false;
++	std::string dir = std::string(getRootDir()) + "/_Netplay", best;
++	DIR *d = opendir(dir.c_str());
++	if (!d) return false;
++	while (dirent *e = readdir(d))
++	{
++		std::string n = e->d_name;
++		if (n.size() > strlen(prefix) + 4 && !n.compare(0, strlen(prefix), prefix) &&
++		    !strcasecmp(n.c_str() + n.size() - 4, ".rbf") && n > best)
++			best = n;
++	}
++	closedir(d);
++	if (best.empty()) return false;
++	FILE *f = fopen(BSX_GO, "w");
++	if (!f) return false;
++	fprintf(f, "%s %s\n", kind.c_str(), id.c_str());
++	fclose(f);
++	printf("BS-X: starting %s for %s %s\n", best.c_str(), kind.c_str(), id.c_str());
++	fpga_load_rbf(("_Netplay/" + best).c_str());
++	return true;
++}
++
++// The Main started with the core: the game or room the BS-X town asked for,
++// loaded once the lobby has it (the game downloaded, the room listed), as if
++// picked in the OSD; given up after 30 s.
++static void bsx_go_poll()
++{
++	static int state = 0;   // 0 not looked yet, 1 waiting, 2 done or nothing
++	static std::string kind, id;
++	static uint64_t since;
++	if (state == 2) return;
++	if (state == 0)
++	{
++		state = 2;
++		FILE *f = fopen(BSX_GO, "r");
++		if (!f) return;
++		char k[8] = {}, i[72] = {};
++		if (fscanf(f, "%7s %71s", k, i) == 2) { kind = k; id = i; state = 1; since = now_ms(); }
++		fclose(f);
++		unlink(BSX_GO);
++		if (state == 1) Info(kind == "room" ? "Joining the room..." : "Getting the game...", 3000);
++		return;
++	}
++	std::string path;
++	bool ok = kind == "room" ? netplay_room_file(id, &path) : netplay_server_game(id, &path);
++	if (ok)
++	{
++		state = 2;
++		printf("BS-X: loading %s\n", path.c_str());
++		user_io_file_tx(path.c_str(), 1, 0, 0, 0);
++	}
++	else if (now_ms() - since > 30000)
++	{
++		state = 2;
++		Info(kind == "room" ? "That room is gone." : "The game did not come from the server.", 4000);
++	}
++}
++
+ static bool room_of(const std::string &full, uint32_t seq, RoomFile *out)
+ {
+ 	if (!in_rooms(full)) return false;
+@@ -3079,6 +3155,7 @@ void netplay_poll(void)
+ {
+ 	ne2000_poll();
+ 	score_poll();
++	bsx_go_poll();
+ 	// The main menu keeps the arcade rooms in _Arcade/_Netplay up to date
+ 	// (SPEC.md 12.5), so a player sees them before loading any MRA. Loading
+ 	// one stops it (netplay_stop() on the core change; the folder stays).
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index ca44529..e35e90e 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -25,6 +25,13 @@ bool netplay_take_file(const char *name, unsigned char index);   // user_io_file
+ int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key, std::string *name = nullptr);
+ // the matchmaker (ROADMAP 6G): this core's room file for a room id ("" none)
+ bool netplay_room_file(const std::string &room_id, std::string *path);
++// From the BS-X town (ROADMAP 6G): a server game by md5 (its file in the lobby's
++// "Server games"), and another core started for a server game ("game", md5)
++// or a room ("room", id): the core's newest _Netplay/<core>_netplay_*.rbf is
++// loaded, and the Main that runs with it loads the game or joins the room
++// once its lobby has it (/tmp/np_bsx_go). False: no such core.
++bool netplay_server_game(const std::string &md5, std::string *path);
++bool netplay_start_core(const std::string &core, const std::string &kind, const std::string &id);
+ bool netplay_neogeo_before(const char *name, int cd_en);
+ void netplay_neogeo_data(int index, uint32_t offset, const uint8_t *data, uint32_t len);
+ void netplay_neogeo_loaded(const char *name, int cd_en, uint32_t config);
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 40ae84f..075e5b9 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -163,13 +163,39 @@ static bool matchmaker(uint16_t ch)
+ 	if (it == rooms.end()) return false;
+ 	const BsxRoom &r = it->second;
+ 	char msg[160];
+-	if (strcasecmp(r.core.c_str(), "SNES"))
++	bool snes = !strcasecmp(r.core.c_str(), "SNES");
++	std::string path;
++	if (r.id == "game")
+ 	{
++		// a server game: in this core from its lobby, or another core started for it
++		if (snes)
++		{
++			if (!netplay_server_game(r.md5, &path))
++			{
++				Info("The game is not here yet:\ntry again in a moment.", 3000);
++				return false;
++			}
++			printf("BS-X: loading the server game %s\n", path.c_str());
++			user_io_file_tx(path.c_str(), 1, 0, 0, 0);
++			return true;
++		}
++		snprintf(msg, sizeof(msg), "Starting the %s core...", r.core.c_str());
++		Info(msg, 2000);
++		if (netplay_start_core(r.core, "game", r.md5)) return true;
++		snprintf(msg, sizeof(msg), "No %s netplay core in _Netplay.", r.core.c_str());
++		Info(msg, 4000);
++		return false;
++	}
++	if (!snes)
++	{
++		// a room of another core: that core started, and it joins
++		snprintf(msg, sizeof(msg), "Starting the %s core to join...", r.core.c_str());
++		Info(msg, 2000);
++		if (netplay_start_core(r.core, "room", r.id)) return true;
+ 		snprintf(msg, sizeof(msg), "That room is a %s game:\njoin it from the %s netplay core.", r.core.c_str(), r.core.c_str());
+ 		Info(msg, 4000);
+ 		return false;
+ 	}
+-	std::string path;
+ 	if (!netplay_room_file(r.id, &path))
+ 	{
+ 		Info("That room is gone.", 3000);
+-- 
+2.43.0
+

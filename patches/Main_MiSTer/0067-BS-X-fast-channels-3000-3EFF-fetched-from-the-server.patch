@@ -1,0 +1,430 @@
+From aeeac18f095bd8cc536872aea7f2293437c9d15d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 14:27:33 +0100
+Subject: [PATCH 067/106] BS-X: fast channels $3000-$3EFF fetched from the
+ server's /bsx/ch when a program tunes them; $3000-$3FFE without the pace
+---
+ support/netplay/test/test_bsx_feed.cpp | 16 +++++
+ support/netplay/test/test_bsx_net.cpp  | 89 +++++++++++++++++++++++
+ support/snes/bsx.cpp                   | 20 ++++--
+ support/snes/bsx_feed.cpp              |  6 ++
+ support/snes/bsx_feed.h                |  4 ++
+ support/snes/bsx_net.cpp               | 98 ++++++++++++++++++++++++--
+ support/snes/bsx_net.h                 | 21 +++++-
+ 7 files changed, 243 insertions(+), 11 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_feed.cpp b/support/netplay/test/test_bsx_feed.cpp
+index 5d9cb3a..b3f72f1 100644
+--- a/support/netplay/test/test_bsx_feed.cpp
++++ b/support/netplay/test/test_bsx_feed.cpp
+@@ -247,6 +247,21 @@ static void test_missing_channel_retries()
+ 	CHECK(!b.r[0].packets.empty(), "missing: the file that appeared is not sent");
+ }
+ 
++// kick (a fast channel fetched): the stream tries again at once, not after
++// RETRY_US
++static void test_kick()
++{
++	files.clear();
++	Bench b;
++	b.q[1].set_channel(0x3000);
++	b.run_ms(50);
++	CHECK(b.q[1].wr == 0, "kick: frames for a channel without files");
++	add_file(0x3000, 0, 440, 3);
++	b.feed.kick(1);
++	b.run_ms(100, 128);
++	CHECK(!b.r[1].packets.empty() && b.r[1].packets[0] == padded(0x3000, 0), "kick: the fetched file is not sent at once");
++}
++
+ static void test_time_channel_left_alone()
+ {
+ 	files.clear();
+@@ -297,6 +312,7 @@ int main()
+ 	test_channel_switch();
+ 	test_stale_generation_dropped();
+ 	test_missing_channel_retries();
++	test_kick();
+ 	test_time_channel_left_alone();
+ 	test_two_streams();
+ 	test_core_reset();
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 2924c57..a7c7020 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -10,6 +10,10 @@
+ #include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <atomic>
+ #include <chrono>
+ #include <fstream>
+ #include <functional>
+@@ -181,10 +185,95 @@ static void test_room_index()
+ 	check(bsx_room_index("").empty(), "room index: empty");
+ }
+ 
++// The fast channels (ROADMAP 6K I2): want() fetches GET /bsx/ch for a channel
++// in $3000-$3EFF only, file(lci, 0) has it then and fetched() counts it; a
++// channel the server lacks (404) is not asked again at once; a new broadcast
++// forgets the fetched ones. Against a small HTTP server in this test.
++static void test_fast()
++{
++	int ls = socket(AF_INET, SOCK_STREAM, 0);
++	int one = 1;
++	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++	sockaddr_in a{};
++	a.sin_family = AF_INET;
++	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	a.sin_port = htons(47872);
++	if (bind(ls, (sockaddr *)&a, sizeof(a)) || listen(ls, 8))
++	{
++		printf("SKIP fast part: no port 47872\n");
++		close(ls);
++		return;
++	}
++	std::atomic<int> ch_asks{0}, missing_asks{0};
++	std::atomic<uint32_t> version{5};
++	std::atomic<bool> stop{false};
++	std::thread srv([&] {
++		while (!stop)
++		{
++			fd_set fs;
++			FD_ZERO(&fs);
++			FD_SET(ls, &fs);
++			timeval tv{0, 50000};
++			if (select(ls + 1, &fs, nullptr, nullptr, &tv) <= 0) continue;
++			int c = accept(ls, nullptr, nullptr);
++			if (c < 0) continue;
++			char req[2048];
++			ssize_t n = recv(c, req, sizeof(req) - 1, 0);
++			req[n > 0 ? n : 0] = 0;
++			std::string r(req), line = r.substr(0, r.find('\r'));
++			std::string b;
++			int code = 200;
++			if (line.find("GET /bsx/ch?") == 0)
++			{
++				ch_asks++;
++				if (line.find("lci=12288 ") != std::string::npos) b = body(1, {{bsx_file_key(0x3000, 0), "PICTURE"}});
++				else { code = 404; missing_asks++; }
++			}
++			else if (line.find("GET /bsx?") == 0)
++			{
++				char want[32];
++				snprintf(want, sizeof(want), "&v=%u ", version.load());
++				if (line.find(want) != std::string::npos) code = 304;
++				else b = body(version, {{bsx_file_key(0x124, 0), "map"}});
++			}
++			else code = 404;
++			char head[160];
++			snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", code, b.size());
++			std::string out = head + b;
++			if (send(c, out.data(), out.size(), 0) < 0) {}
++			close(c);
++		}
++	});
++	{
++		BsxNet net("127.0.0.1", 47872, "k", 200);
++		check(wait_for([&] { return net.version() == 5; }, 3000), "fast: the broadcast arrives");
++		std::vector<uint8_t> got;
++		check(!net.file(0x3000, 0, got), "fast: not held before it is wanted");
++		net.want(0x200);    // not a fast channel: not asked
++		net.want(0x3000);
++		net.want(0x3000);   // asked once
++		check(wait_for([&] { return net.fetched() == 1; }, 3000), "fast: fetched");
++		check(net.file(0x3000, 0, got) && std::string(got.begin(), got.end()) == "PICTURE", "fast: file() has it");
++		check(!net.file(0x3000, 1, got), "fast: only packet 0");
++		net.want(0x3001);
++		check(wait_for([&] { return missing_asks == 1; }, 3000), "fast: a missing channel is asked");
++		net.want(0x3001);
++		std::this_thread::sleep_for(std::chrono::milliseconds(300));
++		check(missing_asks == 1 && ch_asks == 2 && net.fetched() == 1, "fast: a missing channel is not asked again at once, nothing else asked");
++		version = 6;
++		check(wait_for([&] { return net.version() == 6; }, 3000) && !net.file(0x3000, 0, got), "fast: a new broadcast forgets the channels");
++		printf("[bsx_net] fast: %d channel requests\n", ch_asks.load());
++	}
++	stop = true;
++	srv.join();
++	close(ls);
++}
++
+ int main()
+ {
+ 	test_parse();
+ 	test_room_index();
++	test_fast();
+ 	const char *srv = getenv("NP_BSX_SERVER");
+ 	struct stat sb;
+ 	if (srv && !stat(srv, &sb)) test_server(srv);
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 90b6956..79e2269 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -188,7 +188,11 @@ void snes_bsx_poll()
+ 	if (net && !from_net && net->version()) {
+ 		delete feed;
+ 		BsxNet *n = net;
+-		feed = new BsxFeed([n](uint16_t lci, int i, std::vector<uint8_t> &out) { return n->file(lci, i, out); });
++		feed = new BsxFeed([n](uint16_t lci, int i, std::vector<uint8_t> &out) {
++			if (n->file(lci, i, out)) return true;
++			if (i == 0) n->want(lci);   // a program's fast channel: fetched now (BsxNet ignores others)
++			return false;
++		});
+ 		from_net = true;
+ 		next_poll = 0;
+ 		printf("BS-X: broadcast from the server\n");
+@@ -198,6 +202,13 @@ void snes_bsx_poll()
+ 	if (net) {
+ 		static uint32_t last_v;
+ 		if (net->version() != last_v) { last_v = net->version(); DBG("broadcast version %u", last_v); }
++		static unsigned last_fetched;
++		if (from_net && net->fetched() != last_fetched)
++		{
++			last_fetched = net->fetched();
++			DBG("fast channel fetched (%u so far)", last_fetched);
++			feed->kick(1);
++		}
+ 	}
+ 	uint64_t now = now_us();
+ 	if (now < next_poll) return;
+@@ -241,10 +252,11 @@ void snes_bsx_poll()
+ 		budget[s] += add;
+ 		if (budget[s] > 16) budget[s] = 16;
+ 		int allow = (int)budget[s];
+-		// a running program's fast channels: stream 2 on $3F00-$3FFE gets
++		// a running program's fast channels: stream 2 on $3000-$3FFE gets
+ 		// frames as fast as it reads (the pace only matters before a program
+-		// starts; the BIOS uses stream 1)
+-		bool fast = s == 1 && st.ch[1] >= 0x3F00 && st.ch[1] <= 0x3FFE;
++		// starts; the BIOS uses stream 1). $3000-$3EFF: pictures fetched from
++		// the server (BsxNet::want), $3F00-$3FFE: fixed tests
++		bool fast = s == 1 && st.ch[1] >= 0x3000 && st.ch[1] <= 0x3FFE;
+ 		if (fast) allow = BsxFeed::SLOTS;
+ 		if (allow <= 0) continue;
+ 		std::vector<uint8_t> b = feed->poll(st, s, now, allow);
+diff --git a/support/snes/bsx_feed.cpp b/support/snes/bsx_feed.cpp
+index ac38d6e..4d3c4b9 100644
+--- a/support/snes/bsx_feed.cpp
++++ b/support/snes/bsx_feed.cpp
+@@ -7,6 +7,12 @@ void BsxFeed::reset()
+ 	for (int s = 0; s < 2; s++) str[s] = Stream{0, 0, false, 0, {}, 0, 0, false, 0, 0};
+ }
+ 
++void BsxFeed::kick(int s)
++{
++	Stream &t = str[s];
++	if (!t.frames && !t.done) t.wait_until = 0;
++}
++
+ bool BsxFeed::load(Stream &t, uint64_t now_us)
+ {
+ 	t.file.clear();
+diff --git a/support/snes/bsx_feed.h b/support/snes/bsx_feed.h
+index 4008cbf..edaf5cb 100644
+--- a/support/snes/bsx_feed.h
++++ b/support/snes/bsx_feed.h
+@@ -36,6 +36,10 @@ public:
+ 	//   byte 0: stream (0/1), byte 1: generation, then n frames of 23 bytes.
+ 	std::vector<uint8_t> poll(const BsxCoreState &st, int s, uint64_t now_us, int max_frames = SLOTS);
+ 
++	// a missing file may be there now (a fast channel fetched): stream s
++	// tries again at once instead of after RETRY_US
++	void kick(int s);
++
+ 	// for tests and the log
+ 	int file_index(int s) const { return str[s].n; }
+ 	uint32_t frames_sent(int s) const { return str[s].sent; }
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 8865e02..bf7477d 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -61,8 +61,13 @@ bool bsx_parse(const std::string &body, uint32_t *version, BsxFiles *out)
+ 	return true;
+ }
+ 
++const uint16_t BsxNet::FAST_FIRST, BsxNet::FAST_LAST;
++const size_t BsxNet::FAST_HELD;
++const unsigned BsxNet::FAST_RETRY_MS;
++
+ BsxNet::BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms)
+-	: host(host), path_key("/bsx?key=" + http_url_enc(key.empty() ? "-" : key)), port(port), interval_ms(interval_ms)
++	: host(host), path_key("/bsx?key=" + http_url_enc(key.empty() ? "-" : key)),
++	  path_ch("/bsx/ch?key=" + http_url_enc(key.empty() ? "-" : key)), port(port), interval_ms(interval_ms)
+ {
+ 	thr = std::thread([this] { run(); });
+ }
+@@ -93,9 +98,69 @@ bool BsxNet::file(uint16_t lci, int n, std::vector<uint8_t> &out)
+ {
+ 	std::lock_guard<std::mutex> g(mtx);
+ 	auto it = files.find(bsx_file_key(lci, n));
+-	if (it == files.end()) return false;
+-	out = it->second;
+-	return true;
++	if (it != files.end())
++	{
++		out = it->second;
++		return true;
++	}
++	if (n == 0 && fast(lci))
++	{
++		auto c = chans.find(lci);
++		if (c != chans.end())
++		{
++			out = c->second;
++			return true;
++		}
++	}
++	return false;
++}
++
++void BsxNet::want(uint16_t lci)
++{
++	if (!fast(lci)) return;
++	{
++		std::lock_guard<std::mutex> g(mtx);
++		if (chans.count(lci)) return;
++		for (uint16_t w : wanted) if (w == lci) return;
++		auto r = refused.find(lci);
++		if (r != refused.end() && std::chrono::steady_clock::now() < r->second) return;
++		wanted.push_back(lci);
++	}
++	cv.notify_all();
++}
++
++unsigned BsxNet::fetched()
++{
++	std::lock_guard<std::mutex> g(mtx);
++	return n_fetched;
++}
++
++// fetch: one fast channel from the server (on the thread)
++void BsxNet::fetch(uint16_t lci)
++{
++	std::string body;
++	int code = get(path_ch + "&lci=" + std::to_string(lci), &body);
++	uint32_t v = 0;
++	BsxFiles got;
++	std::lock_guard<std::mutex> g(mtx);
++	auto it = got.end();
++	if (code == 200 && bsx_parse(body, &v, &got) && (it = got.find(bsx_file_key(lci, 0))) != got.end())
++	{
++		chans[lci].swap(it->second);
++		chan_order.push_back(lci);
++		while (chan_order.size() > FAST_HELD)
++		{
++			chans.erase(chan_order.front());
++			chan_order.pop_front();
++		}
++		refused.erase(lci);
++		n_fetched++;
++	}
++	else
++	{
++		printf("BS-X: the server has no channel %04X (%d)\n", lci, code);
++		refused[lci] = std::chrono::steady_clock::now() + std::chrono::milliseconds(FAST_RETRY_MS);
++	}
+ }
+ 
+ bool BsxNet::stopping()
+@@ -113,8 +178,29 @@ int BsxNet::get(const std::string &path, std::string *body)
+ void BsxNet::run()
+ {
+ 	int last = 0;   // the last outcome logged: 200/304 ok, else the failure
++	auto next_poll = std::chrono::steady_clock::now();
+ 	while (!stopping())
+ 	{
++		// the fast channels a program asked for, before anything else
++		for (;;)
++		{
++			uint16_t lci;
++			{
++				std::lock_guard<std::mutex> g(mtx);
++				if (wanted.empty() || quit) break;
++				lci = wanted.front();
++			}
++			fetch(lci);
++			std::lock_guard<std::mutex> g(mtx);
++			wanted.pop_front();
++		}
++		if (std::chrono::steady_clock::now() < next_poll)
++		{
++			std::unique_lock<std::mutex> lk(mtx);
++			cv.wait_until(lk, next_poll, [this] { return quit || !wanted.empty(); });
++			continue;
++		}
++		next_poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
+ 		uint32_t have = version();
+ 		std::string body;
+ 		int code = get(path_key + "&v=" + std::to_string(have), &body);
+@@ -125,6 +211,8 @@ void BsxNet::run()
+ 			std::lock_guard<std::mutex> g(mtx);
+ 			files.swap(fresh);
+ 			ver = v;
++			chans.clear();   // a program from the older broadcast fetches its own again
++			chan_order.clear();
+ 			n_answers++;
+ 			printf("BS-X: broadcast version %u from the server (%zu files)\n", v, files.size());
+ 			last = 200;
+@@ -144,7 +232,5 @@ void BsxNet::run()
+ 			else printf("BS-X: the server answered %d\n", code);
+ 			last = code;
+ 		}
+-		std::unique_lock<std::mutex> lk(mtx);
+-		cv.wait_for(lk, std::chrono::milliseconds(interval_ms), [this] { return quit; });
+ 	}
+ }
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index c7a8866..9e3d30d 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -9,8 +9,10 @@
+ #define BSX_NET_H
+ 
+ #include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <deque>
+ #include <map>
+ #include <mutex>
+ #include <string>
+@@ -45,8 +47,20 @@ public:
+ 	bool file(uint16_t lci, int n, std::vector<uint8_t> &out);
+ 	unsigned answers();              // 200 and 304 answers so far (tests)
+ 
++	// A running program's fast channels (ROADMAP 6K I2): its pictures are not
++	// in the broadcast; want() asks GET /bsx/ch?key=<key>&lci=<channel> for one
++	// on the thread, and file(lci, 0) has it from then on (the newest
++	// FAST_HELD; all forgotten when the broadcast changes). A channel the
++	// server does not have is asked again after FAST_RETRY_MS at the earliest.
++	static const uint16_t FAST_FIRST = 0x3000, FAST_LAST = 0x3EFF;
++	static const size_t FAST_HELD = 64;
++	static const unsigned FAST_RETRY_MS = 3000;
++	static bool fast(uint16_t lci) { return lci >= FAST_FIRST && lci <= FAST_LAST; }
++	void want(uint16_t lci);
++	unsigned fetched();              // fast channels fetched so far
++
+ private:
+-	std::string host, path_key;
++	std::string host, path_key, path_ch;
+ 	uint16_t port;
+ 	unsigned interval_ms;
+ 	std::mutex mtx;
+@@ -55,7 +69,12 @@ private:
+ 	uint32_t ver = 0;
+ 	unsigned n_answers = 0;
+ 	BsxFiles files;
++	std::map<uint16_t, std::vector<uint8_t>> chans;
++	std::deque<uint16_t> chan_order, wanted;
++	std::map<uint16_t, std::chrono::steady_clock::time_point> refused;
++	unsigned n_fetched = 0;
+ 	std::thread thr;
++	void fetch(uint16_t lci);
+ 	void run();
+ 	int get(const std::string &path, std::string *body);
+ 	bool stopping();
+-- 
+2.43.0
+

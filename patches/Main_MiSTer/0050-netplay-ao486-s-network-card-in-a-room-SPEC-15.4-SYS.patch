@@ -1,7 +1,7 @@
 From 7d7a12e708d1aa06f08fda937c3d804d96a2044a Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 17 Nov 2026 06:44:49 +0100
-Subject: [PATCH 50/52] netplay: ao486's network card in a room (SPEC 15.4):
+Subject: [PATCH 050/106] netplay: ao486's network card in a room (SPEC 15.4):
  SYS_AO486, OSD Netplay [70:69] (debounced as arcade), lan_thread pairs as the
  other cores (server room AO486 or peer=) and carries the card's frames over
  EthLink (NPE1, not reliable), both sides pair again after 10 s of silence;

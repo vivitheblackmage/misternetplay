@@ -13,8 +13,9 @@
 #
 # Game shortcuts (MGL files in the menu's _ folders, such as _DOS Games) that
 # start the ao486 core with one of these disks are copied to _Netplay/_DOS Games
-# with the core changed to _Netplay/ao486_netplay, so the netplay core starts
-# them from the main menu's Netplay folder; the originals keep the normal core.
+# with the core changed to _Netplay/_Cores/ao486_netplay (_Netplay/ao486_netplay
+# where the core is there, as up to v0.7), so the netplay core starts them from
+# the main menu's Netplay folder; the originals keep the normal core.
 #
 #   ao486_netplay_install.sh [--uninstall] [--dry-run] [--menu-root DIR] [games dir ...]
 #
@@ -35,7 +36,9 @@ if "--menu-root" in args:
 uninstall = "--uninstall" in args
 dry = "--dry-run" in args
 dirs = [a for a in args if not a.startswith("--")]
-NP_RBF = "_Netplay/ao486_netplay"
+# the netplay core's places, the first first: Netplay > Cores, and _Netplay up
+# to v0.7 (a copy that names either is ours)
+NP_RBFS = ["_Netplay/_Cores/ao486_netplay", "_Netplay/ao486_netplay"]
 NP_MGL = os.path.join(menu_root, "_Netplay", "_DOS Games")
 
 KIT = ["NPMENU.EXE", "NPIPX.COM", "NE2000.COM", "GAMES.INI", "NETBOOT.BAT", "README.TXT"]
@@ -234,16 +237,20 @@ def ours(p):
         m = RBF_RE.search(open(p, "rb").read().decode("latin-1"))
     except OSError:
         return False
-    return bool(m) and m.group(1).lower() == NP_RBF.lower()
+    return bool(m) and m.group(1).lower() in [r.lower() for r in NP_RBFS]
 
 
 def shortcuts(with_menu):
     """copy the ao486 shortcuts of disks with the menu to _Netplay/_DOS Games"""
-    nd = os.path.join(menu_root, "_Netplay")
-    have = [f for f in (os.listdir(nd) if os.path.isdir(nd) else [])
-            if f.lower().endswith(".rbf") and (f.lower() == "ao486_netplay.rbf" or f.lower().startswith("ao486_netplay_"))]
-    if not have:
-        print("Shortcuts: no ao486_netplay core in _Netplay, so none were made.")
+    np_rbf = None
+    for r in NP_RBFS:
+        nd = os.path.join(menu_root, os.path.dirname(r))
+        if any(f.lower().endswith(".rbf") and (f.lower() == "ao486_netplay.rbf" or f.lower().startswith("ao486_netplay_"))
+               for f in (os.listdir(nd) if os.path.isdir(nd) else [])):
+            np_rbf = r
+            break
+    if not np_rbf:
+        print("Shortcuts: no ao486_netplay core in _Netplay/_Cores, so none were made.")
         return
     n = 0
     for p, text in ao486_mgls():
@@ -258,7 +265,7 @@ def shortcuts(with_menu):
             continue
         os.makedirs(NP_MGL, exist_ok=True)
         with open(dst, "wb") as f:
-            f.write(RBF_RE.sub("<rbf>%s</rbf>" % NP_RBF, text, count=1).encode("latin-1"))
+            f.write(RBF_RE.sub("<rbf>%s</rbf>" % np_rbf, text, count=1).encode("latin-1"))
     print("Shortcuts: %d %s Netplay -> DOS Games (they start ao486_netplay)." %
           (n, "would go in" if dry else "in"))
 

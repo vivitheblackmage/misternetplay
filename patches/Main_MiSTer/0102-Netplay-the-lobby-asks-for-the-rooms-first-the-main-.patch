@@ -1,0 +1,97 @@
+From 8614c5e79e55a1b937ece0d91b089cfbd78f69bd Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 12:35:14 +0100
+Subject: [PATCH 102/106] Netplay: the lobby asks for the rooms first (the main
+ menu waited over a minute after a boot), the menu's Host lists after the
+ first answer, the arcade MRAs indexed only once an arcade room is there
+---
+ support/netplay/netplay.cpp | 53 +++++++++++++++++++++++++++----------
+ 1 file changed, 39 insertions(+), 14 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 7c8c0e0..2485833 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2583,40 +2583,65 @@ static void menu_join_update(const std::string &list)
+ 	}
+ }
+ 
+-static void *lobby_thread(void *)
++// any_arcade_room: a room of a jtframe core in a /rooms answer
++static bool any_arcade_room(const std::string &list)
+ {
+-	std::string key = "key=" + url_enc(cfg.key[0] ? cfg.key : "-");
+-	if (arc_lobby)
++	size_t pos = 0;
++	while (pos < list.size())
+ 	{
+-		std::map<std::string, std::string> m;
+-		arc_index(getFullPath("_Arcade"), 0, &m);
+-		std::lock_guard<std::mutex> g(arc_mtx);
+-		arc_mras.swap(m);
++		size_t end = list.find('\n', pos);
++		if (end == std::string::npos) end = list.size();
++		size_t t1 = list.find('\t', pos), t2 = t1 == std::string::npos ? t1 : list.find('\t', t1 + 1),
++		       t3 = t2 == std::string::npos ? t2 : list.find('\t', t2 + 1);
++		if (t3 != std::string::npos && t3 < end && is_arcade_core(list.substr(t2 + 1, t3 - t2 - 1))) return true;
++		pos = end + 1;
+ 	}
+-	else
++	return false;
++}
++
++// The lobby: the rooms first, every 3 s (in the main menu its Join and the
++// notices: after a boot the menu waited over a minute for its first rooms);
++// the main menu's Host lists after the first answer and every 30 s; the
++// arcade MRAs (19,000 on a full SD card) indexed only once an arcade room
++// is there to be matched.
++static void *lobby_thread(void *)
++{
++	std::string key = "key=" + url_enc(cfg.key[0] ? cfg.key : "-");
++	if (!arc_lobby)
+ 	{
+ 		download_games(key);
+ 		idx_running = pthread_create(&idx_thread, nullptr, index_thread, nullptr) == 0;
+ 	}
+-	uint64_t last = 0;
++	bool arc_indexed = false;
++	uint64_t last = 0, started = now_ms();
+ 	while (!dl_quit)
+ 	{
+ 		uint64_t now = now_ms();
+-		if (arc_menu && (!menu_host_at || now - menu_host_at >= 30000))
+-		{
+-			menu_host_at = now;
+-			menu_host_update(key);
+-		}
++		if (arc_menu && !menu_host_at && now - started >= 10000) menu_host_at = 1;   // (no rooms answer yet: the Host lists anyway)
+ 		if (srv_mounted && (!last || now - last >= 3000))
+ 		{
+ 			last = now;
+ 			std::string list;
+ 			if (http_get("/rooms?" + key + "&core=" + url_enc(srv_core.c_str()), &list, 1 << 18) && !dl_quit)
+ 			{
++				if (arc_lobby && !arc_indexed && any_arcade_room(list))
++				{
++					std::map<std::string, std::string> m;
++					arc_index(getFullPath("_Arcade"), 0, &m);
++					std::lock_guard<std::mutex> g(arc_mtx);
++					arc_mras.swap(m);
++					arc_indexed = true;
++				}
+ 				update_rooms(list);
+ 				if (arc_menu) menu_join_update(list);
++				if (arc_menu && !menu_host_at) menu_host_at = 1;   // (the Host lists next)
+ 			}
+ 		}
++		if (arc_menu && menu_host_at && (menu_host_at == 1 || now - menu_host_at >= 30000))
++		{
++			menu_host_at = now;
++			menu_host_update(key);
++		}
+ 		usleep(100000);
+ 	}
+ 	return nullptr;
+-- 
+2.43.0
+

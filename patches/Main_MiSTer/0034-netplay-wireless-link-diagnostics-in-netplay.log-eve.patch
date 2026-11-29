@@ -1,8 +1,8 @@
 From 2d05d6a3d22aea174f361c9e87e3db653adc8be3 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 10 Nov 2026 23:11:10 +0100
-Subject: [PATCH 34/42] netplay: wireless link diagnostics in netplay.log every
- 10 s; no repeated 'linked' after a lost link
+Subject: [PATCH 034/106] netplay: wireless link diagnostics in netplay.log
+ every 10 s; no repeated 'linked' after a lost link
 ---
  support/netplay/netplay.cpp  | 48 ++++++++++++++++++++++++++++++++++--
  support/netplay/rfu_link.cpp |  3 +++

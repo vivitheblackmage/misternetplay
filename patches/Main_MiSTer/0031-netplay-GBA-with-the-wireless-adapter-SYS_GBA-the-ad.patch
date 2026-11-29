@@ -1,7 +1,7 @@
 From 38a109987494cdc667523dc0bc6445f689794961 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 10 Nov 2026 20:55:46 +0100
-Subject: [PATCH 31/42] netplay: GBA with the wireless adapter (SYS_GBA): the
+Subject: [PATCH 031/106] netplay: GBA with the wireless adapter (SYS_GBA): the
  adapter thread serves the mailbox from the core's start, pairs on a game load
  with Host/Join and carries the adapters' packets over rfu_link
 ---

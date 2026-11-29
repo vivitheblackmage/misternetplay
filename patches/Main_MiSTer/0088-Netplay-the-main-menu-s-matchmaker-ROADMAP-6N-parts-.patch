@@ -1,0 +1,1663 @@
+From a0ec04f956f2b7a36c1fba2da828060aad34ff07 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 24 Nov 2026 23:28:06 +0100
+Subject: [PATCH 088/106] Netplay: the main menu's matchmaker (ROADMAP 6N,
+ parts 1-3)
+
+- Netplay > Host and Join: RAM folders in _Netplay (tmpfs on _Host and
+  _Join) kept by the main menu's lobby, for the systems whose netplay core is
+  in _Netplay (NES, SNES, Game Boy 2P): Host has a folder per system with an
+  MGL per server game, Join an MGL per waiting room. An MGL loads the newest
+  netplay core; that core's Main reads the MGL it was started from and gets
+  the game and hosts it, or joins the room (the BS-X town's go state, now in
+  memory for a pick in the same Main). The game loads with its save and, for
+  Game Boy 2P, the extension in the index, as from the OSD; a picked room
+  sets the OSD to Join.
+- The join takes the host's settings: a host that refuses with
+  REJ_SETTINGS sends its own in the HELLO_ACK; when the OSD can set every
+  difference (NES and SNES all, Game Boy 2P but the games' extensions), the
+  join sets them and starts the same game's session again on the same socket
+  and place in the room (the host's direct path stays); once per game loaded,
+  logged in netplay.log.
+- Notices: a room that opened while the main menu shows appears top left
+  for 5 s when the menu rests (no key for 3 s, or hidden after osd_timeout);
+  notify=on|off in netplay.ini and a switch first in Join (a hook in
+  menu.cpp: netplay_notice_ui, netplay_menu_pick).
+- Tests: test_menu_mgl; test_take_host_settings; UDP runs with the join's
+  own settings (direct, through the server, one that does not stick) and with
+  Host and Join from the main menu (NES, SNES, Game Boy 2P); test_score waits
+  for its server instead of a fixed half second.
+---
+ menu.cpp                               |  46 ++
+ support/netplay/menu_mgl.cpp           |  84 ++++
+ support/netplay/menu_mgl.h             |  58 +++
+ support/netplay/netplay.cpp            | 558 ++++++++++++++++++++++---
+ support/netplay/netplay.h              |   9 +
+ support/netplay/netplay_proto.cpp      |  51 +++
+ support/netplay/netplay_proto.h        |  12 +
+ support/netplay/netplay_session.cpp    |   9 +
+ support/netplay/netplay_session.h      |   6 +
+ support/netplay/test/.gitignore        |   1 +
+ support/netplay/test/Makefile          |  21 +-
+ support/netplay/test/run_udp_test.sh   |  27 +-
+ support/netplay/test/test_menu_mgl.cpp |  53 +++
+ support/netplay/test/test_netplay.cpp  |  79 ++++
+ support/netplay/test/test_score.cpp    |   9 +-
+ support/netplay/test/udp_harness.cpp   | 119 +++++-
+ 16 files changed, 1075 insertions(+), 67 deletions(-)
+ create mode 100644 support/netplay/menu_mgl.cpp
+ create mode 100644 support/netplay/menu_mgl.h
+ create mode 100644 support/netplay/test/test_menu_mgl.cpp
+
+diff --git a/menu.cpp b/menu.cpp
+index b81a14c..563cbaa 100644
+--- a/menu.cpp
++++ b/menu.cpp
+@@ -1119,6 +1119,41 @@ static void *close_pipe_async(void *arg)
+ 	return NULL;
+ }
+ 
++// netplay (ROADMAP 6N, part 3): a room that opened shows top left in the main
++// menu for 5 s, in the box Info() draws, when the menu rests: no key for 3 s in
++// its core list, or the menu hidden after osd_timeout. A key, or the time,
++// gives the menu back, drawn again (the box drew over its lines). The rooms
++// and the notify= switch are support/netplay's (netplay_menu_notice).
++static bool menu_osd_shown = true;   // the main menu shows (not hidden after osd_timeout)
++
++static void netplay_notice_ui(uint32_t key)
++{
++	static unsigned long last_key = 0, until = 0;
++	static bool showing = false, redraw = false;
++	if (key) last_key = GetTimer(0);
++	if (showing && (key || CheckTimer(until)))
++	{
++		showing = false;
++		OsdMenuCtl(menu_osd_shown ? 1 : 0);   // the menu as it was (a key has woken a hidden one)
++		redraw = true;
++	}
++	if (redraw && menu_osd_shown && menustate == MENU_FILE_SELECT2)
++	{
++		redraw = false;
++		menustate = MENU_FILE_SELECT1;         // its title and list again
++	}
++	if (showing || menustate != MENU_FILE_SELECT2 || !CheckTimer(last_key + 3000)) return;
++	char text[160];
++	if (!netplay_menu_notice(text, sizeof(text))) return;
++	int w = 0, h = 0;
++	OSD_PrintInfo(text, &w, &h, 1);
++	InfoEnable(20, (cfg.direct_video && get_vga_fb()) ? 30 : 10, w, h);   // where Info() puts it
++	OsdUpdate();
++	until = GetTimer(5000);
++	showing = true;
++	redraw = true;
++}
++
+ void HandleUI(void)
+ {
+ 	PROFILE_FUNCTION();
+@@ -1306,6 +1341,7 @@ void HandleUI(void)
+ 	recent = false;
+ 
+ 	if (c && cfg.bootcore[0] != '\0') cfg.bootcore[0] = '\0';
++	uint32_t np_key = c;   // (netplay's notices see the key before the wake below takes it)
+ 
+ 	if (!select_ini && is_menu() && cfg.osd_timeout >= 5)
+ 	{
+@@ -1369,7 +1405,9 @@ void HandleUI(void)
+ 			timeout = 0;
+ 			menu_visible = 1;
+ 		}
++		menu_osd_shown = menu_visible > 0;
+ 	}
++	if (is_menu() && !select_ini) netplay_notice_ui(np_key);
+ 
+ 	//prevent OSD control while script is executing on framebuffer
+ 	if ((!video_fb_state() || video_chvt(0) != 2) && !select_ini)
+@@ -8020,6 +8058,14 @@ void HandleUI(void)
+ 		break;
+ 
+ 	case MENU_CORE_FILE_SELECTED1:
++		// netplay (ROADMAP 6N): Netplay > Join's notices switch is no core to load
++		if (netplay_menu_pick(selPath))
++		{
++			strcpy(selPath, SelectedDir);
++			ScanDirectory(selPath, SCANF_INIT, fs_pFileExt, fs_Options);
++			menustate = MENU_FILE_SELECT1;
++			break;
++		}
+ 		recent_update(SelectedDir, selPath, SelectedLabel, -1);
+ 		menustate = MENU_NONE1;
+ 		memcpy(Selected_tmp, selPath, sizeof(Selected_tmp));
+diff --git a/support/netplay/menu_mgl.cpp b/support/netplay/menu_mgl.cpp
+new file mode 100644
+index 0000000..71fa91a
+--- /dev/null
++++ b/support/netplay/menu_mgl.cpp
+@@ -0,0 +1,84 @@
++// The main menu's matchmaker: the MGL files (menu_mgl.h).
++#include "menu_mgl.h"
++
++#include <ctype.h>
++#include <strings.h>
++
++const MenuSystem MENU_SYSTEMS[] = {
++	{ "NES",  "NES_netplay",       "_NES",         "NES" },
++	{ "SNES", "SNES_netplay",      "_SNES",        "SNES" },
++	{ "GB2P", "GAMEBOY2P_netplay", "_Game Boy 2P", "Game Boy" },
++};
++const int MENU_SYSTEM_COUNT = sizeof(MENU_SYSTEMS) / sizeof(MENU_SYSTEMS[0]);
++
++const MenuSystem *menu_system(const std::string &core)
++{
++	for (int i = 0; i < MENU_SYSTEM_COUNT; i++)
++		if (!strcasecmp(core.c_str(), MENU_SYSTEMS[i].core)) return &MENU_SYSTEMS[i];
++	return nullptr;
++}
++
++static bool hex_id(const std::string &s)
++{
++	if (s.empty() || s.size() > 64) return false;
++	for (char c : s) if (!isxdigit((unsigned char)c)) return false;
++	return true;
++}
++
++std::string mgl_text(const MenuSystem &s, const char *kind, const std::string &id)
++{
++	// (the id is hex, the rest ours: nothing here needs escaping)
++	return std::string("<mistergamedescription>\n"
++	                   "\t<rbf>_Netplay/") + s.rbf + "</rbf>\n"
++	       "\t<netplay kind=\"" + kind + "\" id=\"" + id + "\"/>\n"
++	       "</mistergamedescription>\n";
++}
++
++// the value of attribute name in an element's text ("" none)
++static std::string attr(const std::string &el, const char *name)
++{
++	std::string key = std::string(" ") + name + "=\"";
++	size_t at = el.find(key);
++	if (at == std::string::npos) return "";
++	at += key.size();
++	size_t end = el.find('"', at);
++	return end == std::string::npos ? "" : el.substr(at, end - at);
++}
++
++const char *const MENU_NOTICES_ON = "+ Notices on.mgl";
++const char *const MENU_NOTICES_OFF = "+ Notices off.mgl";
++
++std::string mgl_notices_text()
++{
++	return "<mistergamedescription>\n\t<netplay kind=\"notices\"/>\n</mistergamedescription>\n";
++}
++
++std::vector<std::string> MenuNotices::update(const std::vector<std::pair<std::string, std::string>> &rooms)
++{
++	std::vector<std::string> out;
++	std::set<std::string> now;
++	for (const auto &r : rooms)
++	{
++		now.insert(r.first);
++		if (primed && !seen.count(r.first)) out.push_back(r.second);
++	}
++	seen.swap(now);
++	primed = true;
++	return out;
++}
++
++bool mgl_netplay(const std::string &text, std::string *kind, std::string *id)
++{
++	size_t at = text.find("<netplay ");
++	if (at == std::string::npos) return false;
++	size_t end = text.find('>', at);
++	if (end == std::string::npos) return false;
++	std::string el = text.substr(at, end - at);
++	std::string k = attr(el, "kind"), i = attr(el, "id");
++	if ((k != "game" && k != "room") || !hex_id(i)) return false;
++	if (k == "room" && i.size() != 8) return false;            // a room's id: 8 hex digits
++	if (k == "game" && i.size() != 32) return false;           // a game: its md5
++	*kind = k;
++	*id = i;
++	return true;
++}
+diff --git a/support/netplay/menu_mgl.h b/support/netplay/menu_mgl.h
+new file mode 100644
+index 0000000..bb5e4bd
+--- /dev/null
++++ b/support/netplay/menu_mgl.h
+@@ -0,0 +1,58 @@
++// The main menu's matchmaker (ROADMAP 6N, SPEC.md 7, "The menu's Host and
++// Join"): Netplay > Host and Netplay > Join are RAM folders of MGL files, one
++// per server game and per waiting room. Picking one loads the system's newest
++// netplay core (the MGL's <rbf>); the core's Main reads the MGL it was started
++// from and gets the game (it hosts) or joins the room, as the BS-X town's
++// matchmaker does. Pure logic here (the x86 tests build it); netplay.cpp keeps
++// the folders and reads the MGL.
++#ifndef MENU_MGL_H
++#define MENU_MGL_H
++
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++struct MenuSystem
++{
++	const char *core;     // the server's name for it (a room's core, /roms?core=)
++	const char *rbf;      // the netplay core's file name before its date (in _Netplay)
++	const char *folder;   // its folder in Host (a leading _, or the menu hides it)
++	const char *label;    // in a room's name: "Alex - Contra (NES)"
++};
++
++extern const MenuSystem MENU_SYSTEMS[];
++extern const int MENU_SYSTEM_COUNT;
++
++// menu_system: the system a server core name is (case does not matter), or
++// nullptr when the menu does not list it.
++const MenuSystem *menu_system(const std::string &core);
++
++// mgl_text: the MGL for a game to host (kind "game", id its md5) or a room to
++// join (kind "room", id the room's): the netplay core and our element.
++std::string mgl_text(const MenuSystem &s, const char *kind, const std::string &id);
++
++// mgl_netplay: our element of an MGL's text: the kind ("game" or "room") and
++// the id (hex digits, at most 64). False when there is none or it is not ours.
++bool mgl_netplay(const std::string &text, std::string *kind, std::string *id);
++
++// The main menu's notices (part 3): which rooms are new. update() takes the
++// waiting rooms of an answer (id, the notice's text) and gives the texts of
++// those not seen before, oldest first; the first answer only primes (the
++// rooms already there when the menu came are no news). A room that went is
++// forgotten.
++struct MenuNotices
++{
++	std::set<std::string> seen;
++	bool primed = false;
++	std::vector<std::string> update(const std::vector<std::pair<std::string, std::string>> &rooms);
++};
++
++// the notices' switch in Join (the file's name, the menu shows it without
++// ".mgl"; "+" sorts it first)
++extern const char *const MENU_NOTICES_ON;
++extern const char *const MENU_NOTICES_OFF;
++// its MGL: no core (an official Main that does not know it loads nothing)
++std::string mgl_notices_text();
++
++#endif
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 1500b45..69bc8a3 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -47,6 +47,7 @@
+ #include "../../spi.h"
+ #include "md5.h"
+ #include "member.h"
++#include "menu_mgl.h"
+ #include "http_req.h"
+ #include "../snes/bsx_save.h"
+ #include "../snes/snes.h"
+@@ -82,6 +83,7 @@ struct Config
+ 	char     bsx[8] = {};                 // Satellaview: server, sd, off (empty: server when server= is set)
+ 	bool     member = true;               // a member card (member.cpp): off with member=off
+ 	char     server_pin[160] = {};        // the server's TLS fingerprint ahead (http_req.h; else kept the first time)
++	bool     notify = true;               // the main menu's notices of new rooms (ROADMAP 6N): notify=off none
+ };
+ 
+ // Player names: letters, digits, space and -_. , at most NP_NAME_MAX (the server
+@@ -185,6 +187,7 @@ static bool load_config(Config *c)
+ 		else if (!strcasecmp(k, "direct")) c->direct = !(!strcasecmp(v, "no") || !strcasecmp(v, "0") || !strcasecmp(v, "off"));
+ 		else if (!strcasecmp(k, "member")) c->member = !(!strcasecmp(v, "no") || !strcasecmp(v, "0") || !strcasecmp(v, "off"));
+ 		else if (!strcasecmp(k, "server_pin")) snprintf(c->server_pin, sizeof(c->server_pin), "%s", v);
++		else if (!strcasecmp(k, "notify")) c->notify = !(!strcasecmp(v, "no") || !strcasecmp(v, "0") || !strcasecmp(v, "off"));
+ 	}
+ 	fclose(f);
+ 	// the member card (member.cpp, SPEC.md 7, Members): its key in netplay/, on unless member=off
+@@ -921,6 +924,13 @@ static uint32_t          rom_seq = 0;        // bumps on every user ROM load
+ static Mode              rom_mode = M_OFF;   // session mode for that ROM (OSD, else netplay.ini)
+ static std::string       rom_room;           // server join: the room's id, or "*" (same game)
+ static std::string       rom_rec;            // full path of this ROM's recording file
++// the join takes the host's settings (ROADMAP 6N, part 2): the thread asks
++// (the host's packed settings, for the load seq of the session refused), the
++// main thread sets them (take_poll); took_seq: the session started that way
++static bool              take_want = false;
++static uint32_t          take_value = 0, take_for = 0, took_seq = 0;
++static uint32_t          take_no = 0;        // the load seq whose session the main thread did not start again
++static void read_settings(LocalInfo &li);   // the OSD's settings (main thread)
+ 
+ static std::atomic<bool> reload_req { false };
+ static std::atomic<bool> reload_done { false };
+@@ -1021,6 +1031,7 @@ static void *netplay_thread(void *)
+ 	Mode      mode = M_OFF;         // this session's mode
+ 	uint32_t  seen_rom = 0, seen_msg = 0;
+ 	bool      saved = false, left = false;
++	bool      take_asked = false;   // this session asked the main thread to take the host's settings
+ 	bool      dbg_dumped = true;    // Neo Geo: this session's diagnostics are in their file
+ 
+ 	while (!quit)
+@@ -1045,12 +1056,23 @@ static void *netplay_thread(void *)
+ 				delete s;
+ 				s = nullptr;
+ 			}
+-			delete udp; udp = nullptr;      // leaves the server's room
+-			lobby_host("");
++			// the main thread took the host's settings (take_poll): the same
++			// socket, so the same place in the room and the host's direct path
++			bool retake;
++			{
++				std::lock_guard<std::mutex> g(info_mtx);
++				retake = udp && took_seq == seq;
++			}
++			if (!retake)
++			{
++				delete udp; udp = nullptr;  // leaves the server's room
++				lobby_host("");
++			}
+ 			rec = Recording();
+ 			rec.system = core_sys;
+ 			saved = false;
+ 			left = false;
++			take_asked = false;
+ 			reload_req = false;
+ 			reload_done = false;
+ 
+@@ -1069,7 +1091,9 @@ static void *netplay_thread(void *)
+ 			memcpy(md5b, li.rom2_md5, 16);
+ 
+ 			bool ok = mode != M_OFF;      // OSD "Off": no session for this ROM
+-			if (mode == M_JOIN && !cfg.peer[0] && !cfg.server[0])
++			if (retake)
++				;                         // the join again, on the socket it had
++			else if (mode == M_JOIN && !cfg.peer[0] && !cfg.server[0])
+ 			{
+ 				post_message("Netplay: Join needs peer= or server= in netplay.ini");
+ 				ok = false;
+@@ -1181,9 +1205,28 @@ static void *netplay_thread(void *)
+ 				else snprintf(text, sizeof(text), "%s", s->message());
+ 				post_message(text);
+ 			}
+-			// Over: free the room on the server, and let the lobby drop our room file.
++			// refused for settings the OSD can take: the main thread takes the
++			// host's and starts this game's session again (take_poll)
++			uint32_t hs;
++			if (s->phase() == PH_DONE && !take_asked && s->host_settings(&hs))
++			{
++				take_asked = true;
++				std::lock_guard<std::mutex> g(info_mtx);
++				take_want = true;
++				take_value = hs;
++				take_for = seen_rom;
++			}
++			// Over: free the room on the server, and let the lobby drop our room file
++			// (not while the main thread takes the host's settings: the same
++			// socket goes on, unless it did not start the session again).
++			bool declined = false;
++			if (take_asked && !left)
++			{
++				std::lock_guard<std::mutex> g(info_mtx);
++				declined = take_no == seen_rom;
++			}
+ 			if (s->phase() == PH_DONE) dip_live = 0;
+-			if (udp && s->phase() == PH_DONE && !left)
++			if (udp && s->phase() == PH_DONE && !left && (!take_asked || declined))
+ 			{
+ 				left = true;
+ 				udp->leave();
+@@ -2255,6 +2298,264 @@ static void update_rooms(const std::string &list)
+ 	room_files = now;
+ }
+ 
++// ---------------------------------------------------------------------------
++// The menu's Host and Join (ROADMAP 6N; menu_mgl.h): RAM folders in _Netplay,
++// kept by the menu lobby while the main menu shows. Host has a folder per
++// system with an MGL per server game, Join an MGL per waiting room; only the
++// systems whose netplay core is in _Netplay. Picking one loads that core, and
++// its Main does the rest (menu_go, then bsx_go_poll). Nothing on the SD card
++// but the two empty folders.
++
++static std::string menu_host_dir, menu_join_dir;   // full paths; "" when not kept
++static bool        menu_has[8];                     // MENU_SYSTEMS whose core is in _Netplay
++static uint64_t    menu_host_at = 0;                // when the server's games were asked for
++
++// newest_core: the newest netplay core whose file name begins with rbf ("_",
++// a date, ".rbf"), as an MGL's <rbf> takes it: the largest name ("" none).
++static std::string newest_core(const char *rbf)
++{
++	std::string dir = std::string(getRootDir()) + "/_Netplay", best;
++	size_t n = strlen(rbf);
++	if (DIR *d = opendir(dir.c_str()))
++	{
++		while (dirent *e = readdir(d))
++		{
++			std::string f = e->d_name;
++			if (f.size() > n + 4 && !strncasecmp(f.c_str(), rbf, n) && (f[n] == '_' || f[n] == '.') &&
++			    !strcasecmp(f.c_str() + f.size() - 4, ".rbf") && f > best)
++				best = f;
++		}
++		closedir(d);
++	}
++	return best;
++}
++
++static bool ram_folder(const std::string &dir, const char *opts)
++{
++	mkdir(dir.c_str(), 0755);
++	return is_mount_point(dir) || !mount("tmpfs", dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, opts);
++}
++
++// write_folder: dir holds exactly the MGL files of want (name -> text): the
++// others go, a changed one is written again (whole, then renamed).
++static void write_folder(const std::string &dir, const std::map<std::string, std::string> &want)
++{
++	if (DIR *d = opendir(dir.c_str()))
++	{
++		std::vector<std::string> gone;
++		while (dirent *e = readdir(d))
++		{
++			std::string f = e->d_name;
++			if (f.size() > 4 && !strcasecmp(f.c_str() + f.size() - 4, ".mgl") && !want.count(f)) gone.push_back(f);
++		}
++		closedir(d);
++		for (const std::string &f : gone) unlink((dir + "/" + f).c_str());
++	}
++	for (const auto &w : want)
++	{
++		std::string path = dir + "/" + w.first, have;
++		if (FILE *f = fopen(path.c_str(), "rb"))
++		{
++			char b[1024];
++			size_t n = fread(b, 1, sizeof(b), f);
++			fclose(f);
++			have.assign(b, n);
++		}
++		if (have == w.second) continue;
++		std::string tmp = dir + "/.new";
++		if (FILE *f = fopen(tmp.c_str(), "wb"))
++		{
++			bool ok = fwrite(w.second.data(), 1, w.second.size(), f) == w.second.size();
++			if (fclose(f) || !ok || rename(tmp.c_str(), path.c_str())) unlink(tmp.c_str());
++		}
++	}
++}
++
++// menu_folders_start (main thread, the menu lobby's start): which systems
++// have a core, the two RAM folders and Host's system folders.
++static void menu_folders_start()
++{
++	std::string base = std::string(getRootDir()) + "/_Netplay";
++	bool any = false;
++	for (int i = 0; i < MENU_SYSTEM_COUNT && i < 8; i++) any |= menu_has[i] = !newest_core(MENU_SYSTEMS[i].rbf).empty();
++	menu_host_dir.clear();
++	menu_join_dir.clear();
++	if (!any) return;
++	if (ram_folder(base + "/_Host", "size=2m,mode=0755")) menu_host_dir = base + "/_Host";
++	if (ram_folder(base + "/_Join", "size=1m,mode=0755")) menu_join_dir = base + "/_Join";
++	if (menu_host_dir.empty() || menu_join_dir.empty()) post_message("Netplay: no RAM folder for Host and Join");
++	for (int i = 0; i < MENU_SYSTEM_COUNT && i < 8; i++)
++		if (menu_has[i] && !menu_host_dir.empty()) mkdir((menu_host_dir + "/" + MENU_SYSTEMS[i].folder).c_str(), 0755);
++	menu_host_at = 0;
++}
++
++// menu_folders_drop (main menu without server=): no empty Host and Join.
++// The main menu's notices (part 3): rooms that opened while the menu shows,
++// for menu.cpp (netplay_menu_notice). notify_on: netplay.ini's notify=, the
++// switch in Join (netplay_menu_pick) changes it.
++static std::mutex              notice_mtx;
++static std::deque<std::string> notice_q;
++static MenuNotices             menu_notices;    // (the lobby thread's)
++static std::atomic<bool>       notify_on { true };
++
++// ini_set: netplay.ini's key in [netplay] set to value: that line replaced (the
++// others as they were), else added after [netplay], else [netplay] added at
++// the end; written whole, then renamed.
++static bool ini_set(const char *key, const char *value)
++{
++	std::string path = getFullPath("netplay.ini"), out;
++	std::vector<std::string> lines;
++	if (FILE *f = fopen(path.c_str(), "r"))
++	{
++		char l[640];
++		while (fgets(l, sizeof(l), f)) lines.push_back(l);
++		fclose(f);
++	}
++	bool in_section = false, done = false;
++	int header = -1;
++	size_t kl = strlen(key);
++	for (size_t i = 0; i < lines.size() && !done; i++)
++	{
++		const char *s = lines[i].c_str();
++		while (*s == ' ' || *s == '\t') s++;
++		if (*s == '[') { in_section = !strncasecmp(s, "[netplay]", 9); if (in_section) header = (int)i; continue; }
++		const char *t = s + kl;
++		while (*t == ' ' || *t == '\t') t++;
++		if (in_section && !strncasecmp(s, key, kl) && *t == '=')
++		{
++			lines[i] = std::string(key) + "=" + value + "\n";
++			done = true;
++		}
++	}
++	if (!done && header >= 0) lines.insert(lines.begin() + header + 1, std::string(key) + "=" + value + "\n");
++	else if (!done)
++	{
++		if (!lines.empty() && lines.back().back() != '\n') lines.back() += "\n";
++		lines.push_back("[netplay]\n");
++		lines.push_back(std::string(key) + "=" + value + "\n");
++	}
++	for (const std::string &l : lines) out += l;
++	std::string tmp = path + ".new";
++	FILE *f = fopen(tmp.c_str(), "w");
++	if (!f) return false;
++	bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
++	if (fclose(f) || !ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
++	return true;
++}
++
++bool netplay_menu_notice(char *out, size_t cap)
++{
++	std::lock_guard<std::mutex> g(notice_mtx);
++	if (!notify_on) notice_q.clear();
++	if (notice_q.empty() || !cap) return false;
++	snprintf(out, cap, "%s", notice_q.front().c_str());
++	notice_q.pop_front();
++	return true;
++}
++
++bool netplay_menu_pick(const char *path)
++{
++	std::string p = path ? path : "";
++	for (const char *name : { MENU_NOTICES_ON, MENU_NOTICES_OFF })
++	{
++		std::string tail = std::string("_Netplay/_Join/") + name;
++		if (p.size() < tail.size() || p.compare(p.size() - tail.size(), tail.size(), tail)) continue;
++		bool on = !notify_on;
++		notify_on = on;
++		if (!ini_set("notify", on ? "on" : "off")) Info("Netplay: cannot write netplay.ini", 3000);
++		if (!menu_join_dir.empty())
++			rename((menu_join_dir + "/" + (on ? MENU_NOTICES_OFF : MENU_NOTICES_ON)).c_str(),
++			       (menu_join_dir + "/" + (on ? MENU_NOTICES_ON : MENU_NOTICES_OFF)).c_str());
++		printf("netplay: the menu's notices %s\n", on ? "on" : "off");
++		return true;
++	}
++	return false;
++}
++
++static void menu_folders_drop()
++{
++	std::string base = std::string(getRootDir()) + "/_Netplay";
++	for (const char *n : { "/_Host", "/_Join" })
++	{
++		std::string d = base + n;
++		if (is_mount_point(d)) umount2(d.c_str(), MNT_DETACH);
++		rmdir(d.c_str());                        // (on the SD card: only an empty one)
++	}
++}
++
++// menu_host_update (lobby thread): each system's server games as MGLs.
++static void menu_host_update(const std::string &key)
++{
++	if (menu_host_dir.empty()) return;
++	for (int i = 0; i < MENU_SYSTEM_COUNT && i < 8 && !dl_quit; i++)
++	{
++		if (!menu_has[i]) continue;
++		const MenuSystem &s = MENU_SYSTEMS[i];
++		std::string list;
++		if (!http_get("/roms?" + key + "&core=" + url_enc(s.core), &list, 1 << 20)) continue;   // (as it was)
++		std::map<std::string, std::string> want;
++		struct Ctx { const MenuSystem *s; std::map<std::string, std::string> *want; } ctx { &s, &want };
++		for_lines(list, [](const std::string &md5, const std::string &rest, void *a) {
++			Ctx *c = (Ctx *)a;
++			size_t sp = rest.find(' ');            // "size name"
++			if (!is_hex(md5, 32) || sp == std::string::npos || c->want->size() >= 500) return;
++			std::string name = rest.substr(sp + 1);
++			size_t dot = name.rfind('.');
++			if (dot != std::string::npos && dot) name.resize(dot);
++			std::string file = clean_file(name, 70);
++			if (file.empty()) file = "game";
++			for (int k = 2; c->want->count(file + ".mgl") && k < 100; k++) file = clean_file(name, 64) + " (" + std::to_string(k) + ")";
++			(*c->want)[file + ".mgl"] = mgl_text(*c->s, "game", lower(md5));
++		}, &ctx);
++		write_folder(menu_host_dir + "/" + s.folder, want);
++	}
++}
++
++// menu_join_update (lobby thread): the waiting rooms of systems with a core,
++// "<host> - <game> (<system>)" each.
++static void menu_join_update(const std::string &list)
++{
++	if (menu_join_dir.empty()) return;
++	std::map<std::string, std::string> want;
++	std::vector<std::pair<std::string, std::string>> news;   // (room id, its notice)
++	size_t pos = 0;
++	while (pos < list.size() && want.size() < 100)
++	{
++		size_t end = list.find('\n', pos);
++		if (end == std::string::npos) end = list.size();
++		std::string line = list.substr(pos, end - pos);
++		pos = end + 1;
++		std::string f[8];
++		int k = 0;
++		for (char c : line)
++		{
++			if (c == '\t') { if (++k >= 8) break; }
++			else if (f[k].size() < 200) f[k] += c;
++		}
++		const MenuSystem *s = k == 6 ? menu_system(f[2]) : nullptr;
++		if (!s || !menu_has[s - MENU_SYSTEMS] || !is_hex(f[0], 8) || f[1] != "waiting") continue;
++		char nm[17];
++		clean_name(f[4].c_str(), nm, sizeof(nm));
++		// (Game Boy keeps the extension, as its Rooms folder: it picks GBC or DMG mode)
++		std::string game = f[5];
++		size_t dot = game.rfind('.');
++		if (dot != std::string::npos && dot && strcasecmp(s->core, "GB2P")) game.resize(dot);
++		std::string label = std::string(*nm ? nm : "player") + " - " + game + " (" + s->label + ")";
++		std::string file = clean_file(label, 70);
++		for (int n = 2; want.count(file + ".mgl") && n < 100; n++) file = clean_file(label, 64) + " (" + std::to_string(n) + ")";
++		want[file + ".mgl"] = mgl_text(*s, "room", lower(f[0]));
++		news.push_back({ f[0], std::string(*nm ? nm : "player") + " hosts " + game + " (" + s->label + ")\nNetplay > Join" });
++	}
++	want[notify_on ? MENU_NOTICES_ON : MENU_NOTICES_OFF] = mgl_notices_text();
++	write_folder(menu_join_dir, want);
++	std::vector<std::string> fresh = menu_notices.update(news);
++	if (!fresh.empty() && notify_on)
++	{
++		std::lock_guard<std::mutex> g(notice_mtx);
++		for (const std::string &n : fresh) if (notice_q.size() < 4) notice_q.push_back(n);
++	}
++}
++
+ static void *lobby_thread(void *)
+ {
+ 	std::string key = "key=" + url_enc(cfg.key[0] ? cfg.key : "-");
+@@ -2274,12 +2575,20 @@ static void *lobby_thread(void *)
+ 	while (!dl_quit)
+ 	{
+ 		uint64_t now = now_ms();
++		if (arc_menu && (!menu_host_at || now - menu_host_at >= 30000))
++		{
++			menu_host_at = now;
++			menu_host_update(key);
++		}
+ 		if (srv_mounted && (!last || now - last >= 3000))
+ 		{
+ 			last = now;
+ 			std::string list;
+ 			if (http_get("/rooms?" + key + "&core=" + url_enc(srv_core.c_str()), &list, 1 << 18) && !dl_quit)
++			{
+ 				update_rooms(list);
++				if (arc_menu) menu_join_update(list);
++			}
+ 		}
+ 		usleep(100000);
+ 	}
+@@ -2424,21 +2733,10 @@ void netplay_set_host()
+ 
+ bool netplay_start_core(const std::string &core, const std::string &kind, const std::string &id)
+ {
+-	const char *prefix = !strcasecmp(core.c_str(), "NES") ? "NES_netplay_" :
+-	                     !strcasecmp(core.c_str(), "SNES") ? "SNES_netplay_" : nullptr;
+-	if (!prefix || (kind != "game" && kind != "room")) return false;
++	const MenuSystem *ms = menu_system(core);
++	if (!ms || (kind != "game" && kind != "room")) return false;
+ 	for (char c : id) if (!isalnum((unsigned char)c)) return false;
+-	std::string dir = std::string(getRootDir()) + "/_Netplay", best;
+-	DIR *d = opendir(dir.c_str());
+-	if (!d) return false;
+-	while (dirent *e = readdir(d))
+-	{
+-		std::string n = e->d_name;
+-		if (n.size() > strlen(prefix) + 4 && !n.compare(0, strlen(prefix), prefix) &&
+-		    !strcasecmp(n.c_str() + n.size() - 4, ".rbf") && n > best)
+-			best = n;
+-	}
+-	closedir(d);
++	std::string best = newest_core(ms->rbf);
+ 	if (best.empty()) return false;
+ 	FILE *f = fopen(BSX_GO, "w");
+ 	if (!f) return false;
+@@ -2449,40 +2747,63 @@ bool netplay_start_core(const std::string &core, const std::string &kind, const
+ 	return true;
+ }
+ 
+-// The Main started with the core: the game or room the BS-X town asked for,
+-// loaded once the lobby has it (the game downloaded, the room listed), as if
+-// picked in the OSD; given up after 30 s.
++// The Main started with the core: the game or room the BS-X town asked for
++// (BSX_GO, written before the core load, read after Main's restart) or the
++// menu's Host or Join (menu_go, this Main), loaded once the lobby has it (the
++// game downloaded, the room listed), as if picked in the OSD; given up after
++// 30 s.
++static int         go_state = 0;       // 0 not looked yet, 1 waiting, 2 done or nothing
++static std::string go_kind, go_id;
++static uint64_t    go_since = 0;
++
++static void go_begin(const std::string &kind, const std::string &id)
++{
++	go_kind = kind;
++	go_id = id;
++	go_state = 1;
++	go_since = now_ms();
++	Info(kind == "room" ? "Joining the room..." : "Getting the game: you host it.\nOthers join in Netplay > Join.", 3000);
++}
++
++// the index a game loads at, as the OSD sends it: slot 1, and for Game Boy 2P
++// the extension's number in bits 7:6 ("GBCGB BIN": .gbc 0, .gb 1, .bin 2)
++static unsigned char go_index(const std::string &path)
++{
++	if (core_sys != SYS_GB2P) return 1;
++	size_t dot = path.rfind('.');
++	std::string e = dot == std::string::npos ? "" : lower(path.substr(dot));
++	return (unsigned char)(1 | (e == ".gb" ? 1 : e == ".bin" ? 2 : 0) << 6);
++}
++
+ static void bsx_go_poll()
+ {
+-	static int state = 0;   // 0 not looked yet, 1 waiting, 2 done or nothing
+-	static std::string kind, id;
+-	static uint64_t since;
+-	if (state == 2) return;
+-	if (state == 0)
++	if (go_state == 2) return;
++	if (go_state == 0)
+ 	{
+-		state = 2;
++		go_state = 2;
+ 		FILE *f = fopen(BSX_GO, "r");
+ 		if (!f) return;
+ 		char k[8] = {}, i[72] = {};
+-		if (fscanf(f, "%7s %71s", k, i) == 2) { kind = k; id = i; state = 1; since = now_ms(); }
++		bool got = fscanf(f, "%7s %71s", k, i) == 2;
+ 		fclose(f);
+ 		unlink(BSX_GO);
+-		if (state == 1) Info(kind == "room" ? "Joining the room..." : "Getting the game: you host it,\nothers join from the rooms list.", 3000);
++		if (got) go_begin(k, i);
+ 		return;
+ 	}
+ 	std::string path;
+-	bool ok = kind == "room" ? netplay_room_file(id, &path) : netplay_server_game(id, &path);
++	bool ok = go_kind == "room" ? netplay_room_file(go_id, &path) : netplay_server_game(go_id, &path);
+ 	if (ok)
+ 	{
+-		state = 2;
+-		printf("BS-X: loading %s (%s)\n", path.c_str(), kind == "room" ? "join" : "host");
+-		if (kind == "game") netplay_set_host();
+-		user_io_file_tx(path.c_str(), 1, 0, 0, 0);
++		go_state = 2;
++		printf("netplay: loading %s (%s)\n", path.c_str(), go_kind == "room" ? "join" : "host");
++		if (go_kind == "game") netplay_set_host();
++		else user_io_status_set(osd_netplay_bits(), 3);   // osd_modes[3]: Join (a room picked, whatever the OSD said)
++		user_io_file_tx(path.c_str(), go_index(path), 1, 0, 0);   // (with its save, as the OSD loads it)
+ 	}
+-	else if (now_ms() - since > 30000)
++	else if (now_ms() - go_since > 30000)
+ 	{
+-		state = 2;
+-		Info(kind == "room" ? "That room is gone." : "The game did not come from the server.", 4000);
++		go_state = 2;
++		Info(go_kind == "room" ? "That room is gone." : "The game did not come from the server.", 4000);
+ 	}
+ }
+ 
+@@ -3176,6 +3497,64 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
+ 	// Neo Geo: the memory card is unplugged in a session (SPEC.md 14.2)
+ 	if (core_sys == SYS_ARCADE || core_sys == SYS_NEOGEO || !md5_file(sav.c_str(), li.sav_md5, nullptr, 0)) memset(li.sav_md5, 0, 16);
+ 
++	if (core_sys == SYS_GB2P)
++	{
++		li.gb.ext1       = gb_idx1 >> 6;
++		li.gb.ext2       = gb_idx2 >> 6;
++		gb_boot_md5(li.boot_md5);
++		li.rtc_time = local_unix_time();
++	}
++	read_settings(li);
++
++	{
++		std::lock_guard<std::mutex> g(info_mtx);
++		rom_info = li;
++		rom_path = core_sys == SYS_GB2P ? gb_rom1 : name;
++		rom_index = core_sys == SYS_GB2P ? gb_idx1 : index;
++		rom2_path = core_sys == SYS_GB2P ? gb_rom2 : name;
++		rom2_index = core_sys == SYS_GB2P ? gb_idx2 : index;
++		rom_opensave = opensave;
++		rom_mode = mode;
++		rom_room = room;
++		char rp[512];
++		recording_path(rp, sizeof(rp), cfg.file, name);
++		rom_rec = getFullPath(rp);
++		rom_seq++;
++	}
++	if (!thread_running) start_thread();   // it sees rom_seq != 0 and starts the session
++}
++
++// The OSD bits that change emulation (SPEC.md 8, 10.4, 11.5, 14), as the
++// session packs them; the field list is kept once for reading (here) and
++// setting (take_poll).
++struct SettingBit { System sys; const char *opt; };
++static const SettingBit SETTING_BITS[] = {
++	// NES (Settings, in pack_settings order)
++	{ SYS_NES, "[72:70]" }, { SYS_NES, "[66:65]" }, { SYS_NES, "[64]" }, { SYS_NES, "[25]" },
++	{ SYS_NES, "[28:27]" }, { SYS_NES, "[68:67]" }, { SYS_NES, "[69]" },
++	// SNES
++	{ SYS_SNES, "[15:14]" }, { SYS_SNES, "[3:1]" }, { SYS_SNES, "[16]" }, { SYS_SNES, "[30]" },
++	{ SYS_SNES, "[22:21]" }, { SYS_SNES, "[45:44]" }, { SYS_SNES, "[46]" }, { SYS_SNES, "[31]" },
++	// Game Boy 2P (not the games' extensions)
++	{ SYS_GB2P, "[15:14]" }, { SYS_GB2P, "[41:39]" }, { SYS_GB2P, "[44]" }, { SYS_GB2P, "[37]" },
++	{ SYS_GB2P, "[42]" }, { SYS_GB2P, "[43]" }, { SYS_GB2P, "[11]" },
++};
++
++// The settings fields of a system as values, in SETTING_BITS order.
++static std::vector<uint32_t> setting_values(const LocalInfo &li)
++{
++	switch (core_sys)
++	{
++	case SYS_NES: { const Settings &s = li.settings; return { s.sys_type, s.ram_clear, s.ppu_reset, s.extra_spr, s.mask_edges, s.overscan, s.debug_dots }; }
++	case SYS_SNES: { const SnesSettings &s = li.snes; return { s.region, s.header, s.blend_off, s.aclk, s.wram, s.aram, s.gsu_slowrom, s.sufami_swap }; }
++	case SYS_GB2P: { const GbSettings &s = li.gb; return { s.system, s.mapper, s.extra_spr, s.gba_mode, s.fast_boot, s.audio_mode, s.dupe_save }; }
++	default: return {};
++	}
++}
++
++// read_settings: the OSD's settings into li (main thread: they come over SPI).
++static void read_settings(LocalInfo &li)
++{
+ 	if (core_sys == SYS_GB2P)
+ 	{
+ 		li.gb.system     = (uint8_t)user_io_status_get("[15:14]");
+@@ -3185,10 +3564,6 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
+ 		li.gb.fast_boot  = (uint8_t)user_io_status_get("[42]");
+ 		li.gb.audio_mode = (uint8_t)user_io_status_get("[43]");
+ 		li.gb.dupe_save  = (uint8_t)user_io_status_get("[11]");
+-		li.gb.ext1       = gb_idx1 >> 6;
+-		li.gb.ext2       = gb_idx2 >> 6;
+-		gb_boot_md5(li.boot_md5);
+-		li.rtc_time = local_unix_time();
+ 	}
+ 	if (core_sys == SYS_NEOGEO)
+ 	{
+@@ -3216,23 +3591,90 @@ static void begin_session(const char *name_in, unsigned char index, char opensav
+ 	li.settings.overscan   = (uint8_t)user_io_status_get("[68:67]");
+ 	li.settings.cheats_off = (uint8_t)user_io_status_get("[20]");
+ 	li.settings.debug_dots = (uint8_t)user_io_status_get("[69]");
++}
+ 
++// take_poll (main thread): the host refused the join's settings and sent its
++// own (Session::host_settings): the OSD takes them, as if picked there, and
++// the same game's session starts again (a new rom_seq: the same mode, room
++// and files; its ROM reload brings them into the core). Once per game
++// loaded: a host that still refuses ends it.
++static void take_poll()
++{
++	uint32_t v, seq;
++	LocalInfo li;
+ 	{
+ 		std::lock_guard<std::mutex> g(info_mtx);
+-		rom_info = li;
+-		rom_path = core_sys == SYS_GB2P ? gb_rom1 : name;
+-		rom_index = core_sys == SYS_GB2P ? gb_idx1 : index;
+-		rom2_path = core_sys == SYS_GB2P ? gb_rom2 : name;
+-		rom2_index = core_sys == SYS_GB2P ? gb_idx2 : index;
+-		rom_opensave = opensave;
+-		rom_mode = mode;
+-		rom_room = room;
+-		char rp[512];
+-		recording_path(rp, sizeof(rp), cfg.file, name);
+-		rom_rec = getFullPath(rp);
+-		rom_seq++;
++		if (!take_want) return;
++		take_want = false;
++		v = take_value;
++		seq = take_for;
++		li = rom_info;
++		if (seq != rom_seq) return;           // another game came meanwhile
++	}
++	LocalInfo want = li;
++	if (core_sys == SYS_NES) unpack_settings(v, &want.settings);
++	else if (core_sys == SYS_SNES) unpack_settings(v, &want.snes);
++	else if (core_sys == SYS_GB2P)
++	{
++		GbSettings g;
++		unpack_settings(v, &g);
++		g.ext1 = li.gb.ext1;                   // (the files' own: never set)
++		g.ext2 = li.gb.ext2;
++		want.gb = g;
++	}
++	if (seq == took_seq || (core_sys != SYS_NES && core_sys != SYS_SNES && core_sys != SYS_GB2P))
++	{
++		// refused again after taking them: the thread leaves the room
++		post_message("Netplay: host refused: Different core settings");
++		std::lock_guard<std::mutex> g(info_mtx);
++		take_no = seq;
++		return;
+ 	}
+-	if (!thread_running) start_thread();   // it sees rom_seq != 0 and starts the session
++	std::vector<uint32_t> have = setting_values(li), to = setting_values(want);
++	size_t k = 0;
++	for (const SettingBit &b : SETTING_BITS)
++	{
++		if (b.sys != core_sys) continue;
++		if (k < have.size() && have[k] != to[k])
++		{
++			// (in netplay.log too: on the OSD the next messages may push it out)
++			char line[96];
++			snprintf(line, sizeof(line), "Netplay: took the host's setting %s = %u (was %u)", b.opt, to[k], have[k]);
++			printf("%s\n", line);
++			log_line(line);
++			user_io_status_set(b.opt, to[k]);
++		}
++		k++;
++	}
++	std::lock_guard<std::mutex> g(info_mtx);
++	if (seq != rom_seq) return;
++	read_settings(rom_info);
++	rom_seq++;
++	took_seq = rom_seq;
++}
++
++// menu_go (core load): the core came from an MGL in the menu's Host or Join
++// (menu_folders_start): its game to get and host, or its room to join, for
++// bsx_go_poll as the BS-X town leaves them.
++static void menu_go()
++{
++	const char *p = get_rbf_path();
++	std::string path = p ? p : "", base = std::string(getRootDir()) + "/_Netplay/";
++	if (path.size() < 4 || strcasecmp(path.c_str() + path.size() - 4, ".mgl")) return;
++	if (path.compare(0, base.size() + 6, base + "_Host/") && path.compare(0, base.size() + 6, base + "_Join/")) return;
++	std::string text;
++	if (FILE *f = fopen(path.c_str(), "rb"))
++	{
++		char b[2048];
++		size_t n = fread(b, 1, sizeof(b), f);
++		fclose(f);
++		text.assign(b, n);
++	}
++	std::string kind, id;
++	if (!mgl_netplay(text, &kind, &id)) return;
++	printf("netplay: from the menu, %s %s\n", kind.c_str(), id.c_str());
++	unlink(BSX_GO);                     // (one the town left behind is not this pick)
++	go_begin(kind, id);
+ }
+ 
+ static void start_thread()
+@@ -3268,6 +3710,8 @@ void netplay_start(void)
+ 	// arcade: no games from the server, no room folder (the games are MRA files, SPEC.md 12.5);
+ 	// Neo Geo: none either (ROM sets are folders and zips, SPEC.md 14)
+ 	if (cfg.server[0] && core_sys != SYS_ARCADE && core_sys != SYS_NEOGEO && core_sys != SYS_AO486) server_games_start();
++	// started from the menu's Host or Join: that game or room (bsx_go_poll)
++	if (cfg.server[0]) menu_go();
+ 	// Neo Geo: the core was loaded again for a session; its ROM set follows (netplay_poll)
+ 	neo_ran = false;
+ 	neo_prearm = false;
+@@ -3311,6 +3755,7 @@ void netplay_poll(void)
+ 	ne2000_poll();
+ 	score_poll();
+ 	bsx_go_poll();
++	take_poll();
+ 	// The main menu keeps the arcade rooms in _Arcade/_Netplay up to date
+ 	// (SPEC.md 12.5), so a player sees them before loading any MRA. Loading
+ 	// one stops it (netplay_stop() on the core change; the folder stays).
+@@ -3325,8 +3770,11 @@ void netplay_poll(void)
+ 			core_name.clear();
+ 			srv_core.clear();                // /rooms without core: all of them, the arcade ones kept
+ 			arc_menu = true;
++			notify_on = cfg.notify;
++			menu_folders_start();            // Netplay > Host and Join (ROADMAP 6N)
+ 			server_games_start();
+ 		}
++		else menu_folders_drop();
+ 	}
+ 	if (!thread_running && !core_armed) return;   // lobby messages come before any session
+ 
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index 717f24d..4b7b717 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -39,4 +39,13 @@ bool netplay_neogeo_before(const char *name, int cd_en);
+ void netplay_neogeo_data(int index, uint32_t offset, const uint8_t *data, uint32_t len);
+ void netplay_neogeo_loaded(const char *name, int cd_en, uint32_t config);
+ 
++// The main menu (ROADMAP 6N, part 3; menu.cpp): a notice of a room that
++// opened while the menu shows ("Alex hosts Contra (NES)\nNetplay > Join"),
++// false when there is none or netplay.ini says notify=off. Main thread.
++bool netplay_menu_notice(char *out, size_t cap);
++// The menu picked a file in its core list: true when it was Netplay > Join's
++// notices switch (now the other way, in netplay.ini too); the menu shows the
++// folder again.
++bool netplay_menu_pick(const char *path);
++
+ #endif
+diff --git a/support/netplay/netplay_proto.cpp b/support/netplay/netplay_proto.cpp
+index eb650d9..1ab6300 100644
+--- a/support/netplay/netplay_proto.cpp
++++ b/support/netplay/netplay_proto.cpp
+@@ -95,6 +95,57 @@ uint32_t pack_settings(const NeoSettings &s)
+ 	     | (uint32_t)(s.dips & 7) << 3;
+ }
+ 
++void unpack_settings(uint32_t v, Settings *s)
++{
++	*s = Settings();
++	s->sys_type   = v & 7;
++	s->ram_clear  = (v >> 3) & 3;
++	s->ppu_reset  = (v >> 5) & 1;
++	s->extra_spr  = (v >> 6) & 1;
++	s->mask_edges = (v >> 7) & 3;
++	s->overscan   = (v >> 9) & 3;
++	s->debug_dots = (v >> 12) & 1;
++}
++
++void unpack_settings(uint32_t v, SnesSettings *s)
++{
++	*s = SnesSettings();
++	s->region      = v & 3;
++	s->header      = (v >> 2) & 7;
++	s->blend_off   = (v >> 5) & 1;
++	s->aclk        = (v >> 6) & 1;
++	s->wram        = (v >> 7) & 3;
++	s->aram        = (v >> 9) & 3;
++	s->gsu_slowrom = (v >> 11) & 1;
++	s->sufami_swap = (v >> 12) & 1;
++}
++
++void unpack_settings(uint32_t v, GbSettings *s)
++{
++	*s = GbSettings();
++	s->system     = v & 3;
++	s->mapper     = (v >> 2) & 7;
++	s->extra_spr  = (v >> 5) & 1;
++	s->gba_mode   = (v >> 6) & 1;
++	s->fast_boot  = (v >> 7) & 1;
++	s->audio_mode = (v >> 8) & 1;
++	s->dupe_save  = (v >> 9) & 1;
++	s->ext1       = (v >> 10) & 3;
++	s->ext2       = (v >> 12) & 3;
++}
++
++bool settings_takeable(System sys, uint32_t ours, uint32_t theirs)
++{
++	uint32_t d = ours ^ theirs;
++	switch (sys)
++	{
++	case SYS_NES:  return d && !(d & ~0x1FFFu);   // (13 bits, pack_settings(Settings))
++	case SYS_SNES: return d && !(d & ~0x1FFFu);
++	case SYS_GB2P: return d && !(d & ~0x3FFu);    // bits 10-13: the games' extensions
++	default:       return false;
++	}
++}
++
+ const char *reject_text(uint8_t r)
+ {
+ 	switch (r)
+diff --git a/support/netplay/netplay_proto.h b/support/netplay/netplay_proto.h
+index e6f6946..551b900 100644
+--- a/support/netplay/netplay_proto.h
++++ b/support/netplay/netplay_proto.h
+@@ -165,6 +165,18 @@ struct NeoSettings
+ 
+ uint32_t pack_settings(const NeoSettings &s);
+ 
++// The other way (the join takes the host's settings, ROADMAP 6N): the fields a
++// packed value holds; for Game Boy 2P the extensions too (not settable).
++void unpack_settings(uint32_t v, Settings *s);
++void unpack_settings(uint32_t v, SnesSettings *s);
++void unpack_settings(uint32_t v, GbSettings *s);
++
++// settings_takeable: the join can take the host's packed settings (theirs) in
++// place of its own (ours): they differ, and only in what the OSD sets (NES and
++// SNES: all of it; Game Boy 2P: not the games' extensions). Neo Geo and arcade
++// never (the ROM set and the DIP switches go their own ways).
++bool settings_takeable(System sys, uint32_t ours, uint32_t theirs);
++
+ // Why a session cannot start, or 0 if it can. Same codes go into HELLO_ACK.
+ enum Reject : uint8_t
+ {
+diff --git a/support/netplay/netplay_session.cpp b/support/netplay/netplay_session.cpp
+index 6c09f32..f079957 100644
+--- a/support/netplay/netplay_session.cpp
++++ b/support/netplay/netplay_session.cpp
+@@ -305,6 +305,15 @@ void Session::handle_packet(uint64_t now, const Packet &p)
+ 		{
+ 			if (!p.hello.accept)
+ 			{
++				// the host's own settings come in its answer: take them when the
++				// OSD can set them (the main thread does, and starts again)
++				if (p.hello.reason == REJ_SETTINGS && settings_takeable(sys(), packed_settings(), p.hello.settings))
++				{
++					take_ = true;
++					host_settings_ = p.hello.settings;
++					fail(now, 0, "Netplay: taking the host's settings");
++					return;
++				}
+ 				fail(now, 0, "Netplay: host refused: %s", reject_text(sys(), p.hello.reason));
+ 				return;
+ 			}
+diff --git a/support/netplay/netplay_session.h b/support/netplay/netplay_session.h
+index 50bcadf..d8d61ff 100644
+--- a/support/netplay/netplay_session.h
++++ b/support/netplay/netplay_session.h
+@@ -116,6 +116,10 @@ public:
+ 	// Arcade: the DIP switches both sides use (the host's), valid once armed;
+ 	// the main thread sends them in place of the ROM reload (SPEC.md 12.4).
+ 	uint64_t dip()         const { return dip_; }
++	// The join was refused for its settings and can take the host's (the main
++	// thread sets them and starts the session again; ROADMAP 6N, part 2):
++	// true, and the host's packed settings.
++	bool host_settings(uint32_t *out) const { if (take_) *out = host_settings_; return take_; }
+ 
+ private:
+ 	static constexpr uint32_t WIN = 1024;   // frames of history kept per stream
+@@ -159,6 +163,8 @@ private:
+ 	uint32_t   rtc_time_ = 0;
+ 	uint64_t   dip_ = 0;
+ 	bool       failed_ = false;
++	bool       take_ = false;           // host_settings()
++	uint32_t   host_settings_ = 0;
+ 	bool       reload_req_ = false;
+ 	bool       peer_started_ = false;
+ 	char       msg_[96] = "Netplay: waiting for core";
+diff --git a/support/netplay/test/.gitignore b/support/netplay/test/.gitignore
+index 69eb905..2bbd40a 100644
+--- a/support/netplay/test/.gitignore
++++ b/support/netplay/test/.gitignore
+@@ -4,3 +4,4 @@ md5.o
+ bearssl-obj/
+ libbearssl.a
+ test_tls
++test_menu_mgl
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 19926ed..043a0a2 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -16,7 +16,7 @@ BEAR_INC := -I$(BEAR_DIR)/inc
+ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
+ 
+ .PHONY: test clean
+-test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_tls test_bsx_save udp_harness
++test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_tls test_bsx_save udp_harness test_menu_mgl
+ 	./test_netplay
+ 	./test_bsx_feed
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_net
+@@ -38,6 +38,11 @@ test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_fee
+ 	NP_SYSTEM=gb2p ./run_udp_test.sh
+ 	NP_SYSTEM=gb2p NP_TWO=1 ./run_udp_test.sh
+ 	NP_SYSTEM=gb2p NP_TWO=1 NP_OSD=1 ./run_udp_test.sh
++	./test_menu_mgl
++	NP_JOIN_STATUS='[72:70]=1' ./run_udp_test.sh
++	NP_SYSTEM=snes NP_JOIN_STATUS='[15:14]=2' ./run_udp_test.sh
++	NP_SYSTEM=gb2p NP_JOIN_STATUS='[11]=1' ./run_udp_test.sh
++	NP_JOIN_STATUS='[72:70]=1' NP_JOIN_STUCK=1 NP_EXPECT="Different core settings" ./run_udp_test.sh
+ 	NP_SYSTEM=arcade ./run_udp_test.sh
+ 	NP_SYSTEM=arcade NP_OSD=1 ./run_udp_test.sh
+ 	NP_SYSTEM=arcade NP_OSD=1 NP_OSD_STEPS=1 ./run_udp_test.sh
+@@ -58,6 +63,11 @@ test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_fee
+ 	  NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 ./run_udp_test.sh && \
+ 	  NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh && \
+ 	  NP_SERVER_BIN=$$srv NP_MEMBERS=required ./run_udp_test.sh && \
++	  NP_SERVER_BIN=$$srv NP_JOIN_STATUS='[72:70]=1' ./run_udp_test.sh && \
++	  NP_SERVER_BIN=$$srv NP_MATCHMAKER=1 ./run_udp_test.sh && \
++	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_MATCHMAKER=1 ./run_udp_test.sh && \
++	  NP_SYSTEM=gb2p NP_SERVER_BIN=$$srv NP_MATCHMAKER=1 ./run_udp_test.sh && \
++	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 NP_JOIN_STATUS='[15:14]=2' ./run_udp_test.sh && \
+ 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv ./run_udp_test.sh && \
+ 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 ./run_udp_test.sh && \
+ 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh && \
+@@ -123,6 +133,9 @@ test_member: test_member.cpp ../member.cpp ../member.h ../http_req.cpp ../http_r
+ 	$(CXX) $(CXXFLAGS) -I$(MONO_DIR) $(BEAR_INC) -o $@ test_member.cpp ../member.cpp ../http_req.cpp $(MONO_O) $(BEAR) -lpthread
+ 
+ # TLS to the server (http_req.cpp, SPEC.md 7, Encryption) against real servers
++test_menu_mgl: test_menu_mgl.cpp ../menu_mgl.cpp ../menu_mgl.h
++	$(CXX) $(CXXFLAGS) -o $@ test_menu_mgl.cpp ../menu_mgl.cpp
++
+ test_tls: test_tls.cpp ../http_req.cpp ../http_req.h $(BEAR)
+ 	$(CXX) $(CXXFLAGS) $(BEAR_INC) -o $@ test_tls.cpp ../http_req.cpp $(BEAR) -lpthread
+ 
+@@ -145,10 +158,10 @@ md5.o: $(ROOT)/lib/md5/md5.c
+ 
+ RFU := ../rfu.cpp ../rfu_mailbox.cpp ../rfu_link.cpp ../eth_link.cpp
+ SCORE := ../score.cpp ../score_logic.cpp ../http_req.cpp
+-udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h ../member.cpp ../member.h ../../snes/bsx_save.cpp ../../snes/bsx_save.h fake_bsx_bios.h udp_harness.cpp $(HDRS) md5.o $(MONO_O) $(BEAR)
++udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h ../member.cpp ../member.h ../menu_mgl.cpp ../menu_mgl.h ../../snes/bsx_save.cpp ../../snes/bsx_save.h fake_bsx_bios.h udp_harness.cpp $(HDRS) md5.o $(MONO_O) $(BEAR)
+ 	$(CXX) $(CXXFLAGS) -Wno-psabi -D_FILE_OFFSET_BITS=64 -I$(ROOT) -I$(ROOT)/lib/md5 -I$(MONO_DIR) $(BEAR_INC) \
+-	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../member.cpp ../../snes/bsx_save.cpp udp_harness.cpp md5.o $(MONO_O) $(BEAR) -lpthread
++	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../member.cpp ../menu_mgl.cpp ../../snes/bsx_save.cpp udp_harness.cpp md5.o $(MONO_O) $(BEAR) -lpthread
+ 
+ clean:
+-	rm -f test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_tls test_bsx_save test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o $(MONO_O) $(BEAR)
++	rm -f test_menu_mgl test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_tls test_bsx_save test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o $(MONO_O) $(BEAR)
+ 	rm -rf bearssl-obj
+diff --git a/support/netplay/test/run_udp_test.sh b/support/netplay/test/run_udp_test.sh
+index 06c9f15..2e323d9 100755
+--- a/support/netplay/test/run_udp_test.sh
++++ b/support/netplay/test/run_udp_test.sh
+@@ -74,9 +74,26 @@ echo "host: $h"
+ echo "join: $j"
+ hd=${h##*digest=}; jd=${j##*digest=}
+ repair_what="turns Netplay off and on"; [ -n "${NP_AO486_RELOAD:-}" ] && repair_what="loads the core again"
+-label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_AO486_NET_OFF:+ (Network Off at the start)}${NP_AO486_PLAYERS:+ ($NP_AO486_PLAYERS players)}${NP_TWO:+ (two games)}${NP_NEO_RAN:+ (host played first: core reload)}${NP_NEO_SPLIT_JOIN:+ (the join has the program in two files)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MEMBERS:+ members=$NP_MEMBERS}${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}${NP_GBA_RELOAD:+ ($NP_GBA_RELOAD loads the game again)}${NP_AO486_REPAIR:+ ($NP_AO486_REPAIR $repair_what)}"
++label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_AO486_NET_OFF:+ (Network Off at the start)}${NP_AO486_PLAYERS:+ ($NP_AO486_PLAYERS players)}${NP_TWO:+ (two games)}${NP_NEO_RAN:+ (host played first: core reload)}${NP_NEO_SPLIT_JOIN:+ (the join has the program in two files)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MEMBERS:+ members=$NP_MEMBERS}${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}${NP_GBA_RELOAD:+ ($NP_GBA_RELOAD loads the game again)}${NP_AO486_REPAIR:+ ($NP_AO486_REPAIR $repair_what)}${NP_JOIN_STATUS:+ (the join has $NP_JOIN_STATUS: takes the host settings)}${NP_MATCHMAKER:+ (Netplay > Host and Join in the main menu)}"
+ ok=0
+ [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ $tr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
++# NP_MATCHMAKER (ROADMAP 6N, part 1): the host picked its game in Netplay >
++# Host, the join the host's room in Netplay > Join; each core's Main loaded
++# them (with the save) from the MGL it was started from
++if [ $ok -eq 1 ] && [ -n "${NP_MATCHMAKER:-}" ]; then
++	grep -q "picked _Netplay/_Host/" "$tmp/host.log" || { echo "host: did not pick in Netplay > Host"; ok=0; }
++	grep -q "picked _Netplay/_Join/.*Host - " "$tmp/join.log" || { echo "join: did not pick the host's room in Netplay > Join"; ok=0; }
++	for side in host join; do
++		grep -q "the pick loads" "$tmp/$side.log" || { echo "$side: the pick's Main loaded nothing"; ok=0; }
++	done
++fi
++# NP_JOIN_STATUS (ROADMAP 6N, part 2): the host refused the join's settings,
++# the join took the host's (its OSD set) and the session played in step
++if [ $ok -eq 1 ] && [ -n "${NP_JOIN_STATUS:-}" ]; then
++	grep -q "took the host's setting" "$tmp/join.log" || { echo "join: did not take the host's settings"; ok=0; }
++	grep -q "\[harness\] status_set" "$tmp/join.log" || { echo "join: no OSD setting set"; ok=0; }
++	grep -q "\[harness\] status_set" "$tmp/host.log" && { echo "host: its own settings changed"; ok=0; }
++fi
+ # GBA wireless adapter: both linked (and through the server: with the other's name)
+ if [ $ok -eq 1 ] && [ "${NP_SYSTEM:-}" = gba ]; then
+ 	for side in host join; do
+@@ -146,6 +163,8 @@ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ] && [ "${NP_SYSTEM:-}" != gba ] &
+ 		if [ "${NP_SYSTEM:-}" = arcade ]; then
+ 			grep -q "room file: Par..Host - Bubble Bobble (Japan, Ver 0.1).mra" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+ 			grep -q "room file" "$tmp/host.log" && { echo "host: listed its own room"; ok=0; }
++		elif [ -n "${NP_MATCHMAKER:-}" ]; then
++			grep -q "the pick loads .*/Rooms/Par..Host - $g1/game.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+ 		elif [ -n "${NP_TWO:-}" ]; then
+ 			grep -qE "room file: Par..Host - $g1 \+ $g2/game2?\.$ext" "$tmp/join.log" || { echo "join: room file name"; ok=0; }
+ 		else
+@@ -164,6 +183,12 @@ if [ -n "${NP_EXPECT:-}" ]; then
+ 	ok=1
+ 	grep -q "playing" "$tmp/host.log" "$tmp/join.log" && { echo "a session started"; ok=0; }
+ 	grep -q "$NP_EXPECT" "$tmp/host.log" || { echo "host: no \"$NP_EXPECT\""; ok=0; }
++	# NP_JOIN_STUCK: the join took the host's settings once, was refused again
++	# and gave up (no loop)
++	if [ -n "${NP_JOIN_STUCK:-}" ]; then
++		grep -q "host refused: Different core settings" "$tmp/join.log" || { echo "join: did not give up"; ok=0; }
++		[ "$(grep -c '\[harness\] status_set' "$tmp/join.log")" = 1 ] || { echo "join: took the settings more than once"; ok=0; }
++	fi
+ fi
+ if [ $ok -eq 1 ]; then
+ 	echo "PASS $label"
+diff --git a/support/netplay/test/test_menu_mgl.cpp b/support/netplay/test/test_menu_mgl.cpp
+new file mode 100644
+index 0000000..9ea2df4
+--- /dev/null
++++ b/support/netplay/test/test_menu_mgl.cpp
+@@ -0,0 +1,53 @@
++// The main menu's matchmaker: the systems it lists, the MGL it writes and
++// reading our element back (menu_mgl.h, ROADMAP 6N).
++#include <stdio.h>
++#include <string>
++#include "../menu_mgl.h"
++
++static int fails = 0, checks = 0;
++#define CHECK(c, ...) do { checks++; if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
++
++int main()
++{
++	const MenuSystem *nes = menu_system("nes"), *gb = menu_system("GB2P");
++	CHECK(nes && std::string(nes->rbf) == "NES_netplay" && std::string(nes->folder) == "_NES", "nes");
++	CHECK(gb && std::string(gb->rbf) == "GAMEBOY2P_netplay" && gb->folder[0] == '_', "gb2p");
++	CHECK(!menu_system("GBA") && !menu_system("JTBUBL") && !menu_system(""), "not listed");
++
++	std::string t = mgl_text(*nes, "room", "a1b2c3d4");
++	CHECK(t.find("<mistergamedescription>") == 0 && t.find("<rbf>_Netplay/NES_netplay</rbf>") != std::string::npos &&
++	      t.find("<netplay kind=\"room\" id=\"a1b2c3d4\"/>") != std::string::npos, "room MGL: %s", t.c_str());
++	std::string kind, id;
++	CHECK(mgl_netplay(t, &kind, &id) && kind == "room" && id == "a1b2c3d4", "room back: %s %s", kind.c_str(), id.c_str());
++	std::string md5 = "0123456789abcdef0123456789abcdef";
++	CHECK(mgl_netplay(mgl_text(*gb, "game", md5), &kind, &id) && kind == "game" && id == md5, "game back");
++
++	// not ours, or not well formed: nothing
++	const char *bad[] = {
++		"<mistergamedescription><rbf>_Console/NES</rbf></mistergamedescription>",
++		"<netplay kind=\"room\" id=\"a1b2c3d\"/>",                       // 7 digits
++		"<netplay kind=\"room\" id=\"a1b2c3dz\"/>",                      // not hex
++		"<netplay kind=\"host\" id=\"a1b2c3d4\"/>",                      // another kind
++		"<netplay kind=\"game\" id=\"a1b2c3d4\"/>",                      // a game is an md5
++		"<netplay kind=\"room\" id=\"a1b2c3d4\"",                        // no end
++		"<netplay id=\"a1b2c3d4\"/>",
++	};
++	for (const char *b : bad) CHECK(!mgl_netplay(b, &kind, &id), "taken: %s", b);
++
++	// the notices (part 3): the first answer primes; a room that opens is news
++	// once; one that went and came back (a new id) is news again
++	MenuNotices mn;
++	CHECK(mn.update({ { "aaaaaaaa", "Al hosts Contra (NES)" } }).empty(), "the first answer is no news");
++	std::vector<std::string> n = mn.update({ { "aaaaaaaa", "Al hosts Contra (NES)" }, { "bbbbbbbb", "Bo hosts F-Zero (SNES)" } });
++	CHECK(n.size() == 1 && n[0] == "Bo hosts F-Zero (SNES)", "a new room: %zu", n.size());
++	CHECK(mn.update({ { "bbbbbbbb", "Bo hosts F-Zero (SNES)" } }).empty(), "a room that went is no news");
++	n = mn.update({ { "bbbbbbbb", "x" }, { "aaaaaaaa", "Al hosts Contra (NES)" } });
++	CHECK(n.size() == 1 && n[0] == "Al hosts Contra (NES)", "back again: %zu", n.size());
++	// the switch: sorts before rooms, no core in its MGL, not ours to load
++	CHECK(std::string(MENU_NOTICES_ON) < "0" && std::string(MENU_NOTICES_OFF) < "0", "the switch sorts first");
++	CHECK(mgl_notices_text().find("<rbf>") == std::string::npos && !mgl_netplay(mgl_notices_text(), &kind, &id), "the switch's MGL");
++
++	if (fails) { printf("FAIL test_menu_mgl: %d of %d\n", fails, checks); return 1; }
++	printf("PASS test_menu_mgl: %d checks\n", checks);
++	return 0;
++}
+diff --git a/support/netplay/test/test_netplay.cpp b/support/netplay/test/test_netplay.cpp
+index b164e0e..6b0a3a3 100644
+--- a/support/netplay/test/test_netplay.cpp
++++ b/support/netplay/test/test_netplay.cpp
+@@ -960,6 +960,84 @@ static void test_neogeo()
+ 	}
+ }
+ 
++// The join takes the host's settings (ROADMAP 6N, part 2): a host that refuses
++// with REJ_SETTINGS sends its own packed settings in the HELLO_ACK; the join
++// ends with "taking the host's settings" and hands them on (the main thread
++// sets the OSD bits and starts the session again). Only what the OSD can set:
++// NES and SNES all of it, Game Boy 2P not the games' extensions (the files)
++// nor the boot ROM; Neo Geo and arcade never. The settings unpack to what was
++// packed.
++static void test_take_host_settings()
++{
++	printf("join takes the host's settings\n");
++	uint32_t got = 0;
++	{
++		Pair P(3);
++		LocalInfo jb = make_info();
++		jb.settings.sys_type = 1;                 // PAL; the host is NTSC
++		P.b.set_local(jb);
++		P.run_until([&] { return P.b.phase() == PH_DONE; }, 5000);
++		CHECKM(P.b.failed() && strstr(P.b.message(), "taking the host's settings"), "nes: %s", P.b.message());
++		CHECK(P.b.host_settings(&got) && got == pack_settings(make_info().settings));
++		CHECK(P.a.phase() == PH_HANDSHAKE);       // the host waits on
++		CHECK(P.fa.state == FS_IDLE && P.fb.state == FS_IDLE);
++		Settings u {};
++		unpack_settings(got, &u);
++		CHECK(pack_settings(u) == got && u.sys_type == 0 && u.ram_clear == 1);
++	}
++	{
++		Pair P(3, Timing(), SYS_SNES, SYS_SNES);
++		LocalInfo jb = make_info(SYS_SNES);
++		jb.snes.region = 2;
++		jb.snes.header = 5;
++		P.b.set_local(jb);
++		P.run_until([&] { return P.b.phase() == PH_DONE; }, 5000);
++		CHECKM(P.b.failed() && strstr(P.b.message(), "taking the host's settings"), "snes: %s", P.b.message());
++		CHECK(P.b.host_settings(&got) && got == pack_settings(make_info(SYS_SNES).snes));
++		SnesSettings u {};
++		unpack_settings(got, &u);
++		CHECK(pack_settings(u) == got && u.region == 0 && u.wram == 1 && u.aram == 3);
++	}
++	{
++		Pair P(3, Timing(), SYS_GB2P, SYS_GB2P);
++		LocalInfo jb = make_info(SYS_GB2P);
++		jb.gb.dupe_save = 1;
++		jb.gb.mapper = 3;
++		P.b.set_local(jb);
++		P.run_until([&] { return P.b.phase() == PH_DONE; }, 20000);
++		CHECKM(P.b.failed() && strstr(P.b.message(), "taking the host's settings"), "gb2p: %s", P.b.message());
++		CHECK(P.b.host_settings(&got));
++		GbSettings u {};
++		unpack_settings(got, &u);
++		CHECK(pack_settings(u) == got && u.dupe_save == 0 && u.mapper == 0);
++	}
++	// what the OSD cannot set: refused as before, nothing to take
++	{
++		Pair P(3, Timing(), SYS_GB2P, SYS_GB2P);
++		LocalInfo jb = make_info(SYS_GB2P);
++		jb.gb.ext1 = 1;                           // game 1 is a .gb here, a .gbc there
++		P.b.set_local(jb);
++		P.run_until([&] { return P.b.phase() == PH_DONE; }, 20000);
++		CHECKM(P.b.failed() && strstr(P.b.message(), "Different core settings") && !P.b.host_settings(&got), "gb2p ext: %s", P.b.message());
++	}
++	{
++		Pair P(3, Timing(), SYS_GB2P, SYS_GB2P);
++		LocalInfo jb = make_info(SYS_GB2P);
++		jb.boot_md5[3] = 9;
++		P.b.set_local(jb);
++		P.run_until([&] { return P.b.phase() == PH_DONE; }, 20000);
++		CHECKM(P.b.failed() && !P.b.host_settings(&got), "gb2p boot: %s", P.b.message());
++	}
++	CHECK(!settings_takeable(SYS_NEOGEO, 0, 1) && !settings_takeable(SYS_ARCADE, 0, 1));
++	CHECK(!settings_takeable(SYS_NES, 5, 5));    // the same: nothing to take
++	// a session that played took nothing
++	{
++		Pair P(3);
++		P.run_until([&] { return P.a.frames() > 50 && P.b.frames() > 50; }, 20000);
++		CHECK(!P.b.host_settings(&got));
++	}
++}
++
+ int main()
+ {
+ 	test_packets();
+@@ -997,6 +1075,7 @@ int main()
+ 	test_arcade_rejects();
+ 	test_arcade_record_replay();
+ 	test_neogeo();
++	test_take_host_settings();
+ 
+ 	if (g_fail) { printf("FAIL: %d of %d checks\n", g_fail, g_checks); return 1; }
+ 	printf("PASS: %d checks\n", g_checks);
+diff --git a/support/netplay/test/test_score.cpp b/support/netplay/test/test_score.cpp
+index f07e22e..14a7184 100644
+--- a/support/netplay/test/test_score.cpp
++++ b/support/netplay/test/test_score.cpp
+@@ -132,10 +132,15 @@ static void test_server(const char *bin)
+ 	mkdir((dir + "/bsx/scores").c_str(), 0755);
+ 	std::ofstream(dir + "/bsx/scores/test.ini") << DEF;
+ 	pid_t srv = run_server(bin, dir + "/netplay-server.ini");
+-	std::this_thread::sleep_for(std::chrono::milliseconds(500));
++	// up to 10 s for the server (a fixed half second lost the race on a busy machine)
+ 	auto never = [] { return false; };
+ 	std::string body;
+-	int code = http_request("127.0.0.1", 47873, "GET", "/scoredef?key=k3y&md5=00112233445566778899aabbccddeeff", "", nullptr, &body, 8192, never);
++	int code = -1;
++	for (int i = 0; i < 100 && code < 0; i++)
++	{
++		std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		code = http_request("127.0.0.1", 47873, "GET", "/scoredef?key=k3y&md5=00112233445566778899aabbccddeeff", "", nullptr, &body, 8192, never);
++	}
+ 	if (code == 404 && body.find("not found") != std::string::npos && body.find("description") == std::string::npos)
+ 	{
+ 		printf("SKIP server part: %s has no /scoredef (a server without high scores)\n", bin);
+diff --git a/support/netplay/test/udp_harness.cpp b/support/netplay/test/udp_harness.cpp
+index cbb63ec..dda9f00 100644
+--- a/support/netplay/test/udp_harness.cpp
++++ b/support/netplay/test/udp_harness.cpp
+@@ -8,6 +8,7 @@
+ // run_udp_test.sh starts a host and a join and compares the digests.
+ 
+ #include <mutex>
++#include <map>
+ #include <deque>
+ #include <thread>
+ #include <atomic>
+@@ -127,9 +128,28 @@ static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58], GB2P [
+ 
+ static bool osd_visible = false;            // NP_OSD_STEPS: the OSD is open while the option changes
+ static uint32_t ao486_net = 1;              // ao486 OSD Network [66]; NP_AO486_NET_OFF=1: Off at the start
++// NP_JOIN_STATUS="[72:70]=1,...": the join's OSD has these settings (the
++// host the defaults below); netplay may set the settings to the host's
++// (ROADMAP 6N, part 2), which lands here too
++static std::map<std::string, uint32_t> status_ovr;
++static unsigned status_sets = 0;
++
++static bool setting_opt(const char *opt)
++{
++	static const char *nes[] = { "[72:70]", "[66:65]", "[64]", "[25]", "[28:27]", "[68:67]", "[69]" };
++	static const char *sn[] = { "[15:14]", "[3:1]", "[16]", "[30]", "[22:21]", "[45:44]", "[46]", "[31]" };
++	static const char *gb[] = { "[15:14]", "[41:39]", "[44]", "[37]", "[42]", "[43]", "[11]" };
++	const char **l = gb2p ? gb : snes ? sn : nes;
++	size_t n = gb2p ? 7 : snes ? 8 : 7;
++	for (size_t i = 0; i < n; i++) if (!strcmp(opt, l[i])) return true;
++	return false;
++}
++
+ char user_io_osd_is_visible() { return osd_visible; }
+ uint32_t user_io_status_get(const char *opt, int)
+ {
++	auto ov = status_ovr.find(opt);
++	if (ov != status_ovr.end()) return ov->second;
+ 	if (ao486) return !strcmp(opt, "[70:69]") ? osd_netplay : !strcmp(opt, "[66]") ? ao486_net : 0;
+ 	if (!strcmp(opt, gba || neogeo ? "[46:45]" : arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+ 	if (arcade || neogeo) return 0;   // Neo Geo: AES, NTSC, UniBIOS, DIPs off
+@@ -143,7 +163,20 @@ uint32_t user_io_status_get(const char *opt, int)
+ 
+ void user_io_status_set(const char *opt, uint32_t value, int)
+ {
+-	if (gb2p && !strcmp(opt, "[6]")) status6 = value;
++	// the OSD's Netplay option: a pick from the menu or the town sets Host or Join
++	if (!strcmp(opt, ao486 ? "[70:69]" : gba || neogeo ? "[46:45]" : arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]"))
++	{
++		osd_netplay = value;
++		printf("[harness] OSD Netplay = %u\n", value);
++	}
++	else if (!arcade && !gba && !neogeo && !ao486 && setting_opt(opt))
++	{
++		// NP_JOIN_STUCK: the OSD keeps its value (the host must refuse again)
++		if (!getenv("NP_JOIN_STUCK")) status_ovr[opt] = value;
++		status_sets++;
++		printf("[harness] status_set %s=%u%s\n", opt, value, getenv("NP_JOIN_STUCK") ? " (stuck)" : "");
++	}
++	else if (gb2p && !strcmp(opt, "[6]")) status6 = value;
+ 	else if (ao486 && !strcmp(opt, "[66]") && value == 1 && !ao486_net) { ao486_net = 1; printf("[harness] ao486 Network turned On by netplay\n"); }
+ 	else { printf("[harness] unexpected status_set %s\n", opt); reloads += 100; }
+ }
+@@ -160,8 +193,20 @@ void DisableIO()
+ 	spi_cmd = -1;
+ }
+ 
++// NP_MATCHMAKER: the first load after the menu's pick is the player's (its
++// Main loads the game or the room's file), not a session's reload
++static bool go_load_expected = false;
++
+ int user_io_file_tx(const char *name, unsigned char index, char opensave, char, char, uint32_t)
+ {
++	if (go_load_expected)
++	{
++		go_load_expected = false;
++		printf("[harness] the pick loads %s index %u opensave %d\n", name, index, opensave);
++		if (!opensave) { printf("[harness] the pick loads without its save\n"); reloads += 100; }
++		netplay_note_file(name, index, opensave);
++		return 1;
++	}
+ 	reloads++;
+ 	printf("[harness] reload %s index %u opensave %d\n", name, index, opensave);
+ 	const char *b = strrchr(name, '/');
+@@ -388,7 +433,10 @@ static bool        core_reload = false;
+ static int         core_reloads = 0;
+ static std::thread stepper;
+ static std::atomic<bool> stepping { false };
+-const char *get_rbf_path() { return "_Console/NeoGeo_netplay.rbf"; }
++// the path the core was started from (an MGL from the menu's Host or Join
++// with NP_MATCHMAKER; Neo Geo's tests: its core)
++static std::string rbf_path = "_Console/NeoGeo_netplay.rbf";
++const char *get_rbf_path() { return rbf_path.c_str(); }
+ int fpga_load_rbf(const char *name, const char *, const char *)
+ {
+ 	printf("[harness] core reload %s\n", name);
+@@ -918,6 +966,43 @@ static int run_plain(const char *ext)
+ 	return ok ? 0 : 1;
+ }
+ 
++// NP_MATCHMAKER (ROADMAP 6N): the main menu's Netplay > Host and Join. The
++// netplay core is in _Netplay; the menu's lobby fills the RAM folders; the
++// host picks Host > <system> > game, the join the host's room in Join. Out:
++// the MGL picked (its path under the SD card's root).
++static bool menu_pick(bool host, std::string *out)
++{
++	const char *rbf = gb2p ? "GAMEBOY2P_netplay" : snes ? "SNES_netplay" : "NES_netplay";
++	std::string cores = getFullPath("_Netplay");
++	mkdir(cores.c_str(), 0755);
++	if (FILE *c = fopen((cores + "/" + rbf + "_20261121.rbf").c_str(), "wb")) fclose(c);
++	menu_mode = true;
++	std::string want = std::string("_Netplay/_Host/") + (gb2p ? "_Game Boy 2P" : snes ? "_SNES" : "_NES") + "/game.mgl";
++	for (uint64_t t = now_ms(); out->empty() && now_ms() - t < 15000; usleep(10000))
++	{
++		netplay_poll();
++		char nt[160];
++		if (netplay_menu_notice(nt, sizeof(nt))) printf("[harness] notice: %s\n", nt);   // (part 3; when the room came after the first answer)
++		struct stat st;
++		if (host && !stat(getFullPath(want.c_str()), &st)) *out = want;
++		if (!host)
++			if (DIR *d = opendir(getFullPath("_Netplay/_Join")))
++			{
++				while (dirent *e = readdir(d))
++				{
++					std::string n = e->d_name;
++					if (n.find("Host - ") != std::string::npos && n.size() > 4 && n.compare(n.size() - 4, 4, ".mgl") == 0) *out = "_Netplay/_Join/" + n;
++				}
++				closedir(d);
++			}
++	}
++	if (out->empty()) { printf("[harness] nothing to pick in Netplay > %s\n", host ? "Host" : "Join"); return false; }
++	char text[1024] = {};
++	if (FILE *m = fopen(getFullPath(out->c_str()), "rb")) { size_t n = fread(text, 1, sizeof(text) - 1, m); text[n] = 0; fclose(m); }
++	printf("[harness] picked %s:\n%s", out->c_str(), text);
++	return true;
++}
++
+ int main(int argc, char **argv)
+ {
+ 	snes = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "snes");
+@@ -934,6 +1019,18 @@ int main(int argc, char **argv)
+ 	if (argc != 4) { fprintf(stderr, "usage: udp_harness <host|join> <workdir> <frames>\n"); return 2; }
+ 	bool host = !strcmp(argv[1], "host");
+ 	workdir = argv[2];
++	if (!host && getenv("NP_JOIN_STATUS"))
++	{
++		std::string l = getenv("NP_JOIN_STATUS");
++		for (size_t at = 0; at < l.size(); )
++		{
++			size_t comma = l.find(',', at);
++			std::string item = l.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
++			size_t eq = item.find('=');
++			if (eq != std::string::npos) status_ovr[item.substr(0, eq)] = (uint32_t)atoi(item.c_str() + eq + 1);
++			at = comma == std::string::npos ? l.size() : comma + 1;
++		}
++	}
+ 	// NP_OSD=1: netplay.ini says mode=off, the OSD "Netplay" option picks host/join
+ 	bool osd = getenv("NP_OSD") != nullptr;
+ 	if (getenv("NP_AO486_NET_OFF")) ao486_net = 0;
+@@ -998,8 +1095,19 @@ int main(int argc, char **argv)
+ 		make_rom(getFullPath("cgb_boot.bin"), getenv("NP_BOOTSALT") ? atoi(getenv("NP_BOOTSALT")) : 4);
+ 		netplay_note_file("cgb_boot.bin", 4, 0);
+ 	}
++	bool mm = server && getenv("NP_MATCHMAKER");
++	if (mm)
++	{
++		// the pick loads the core: Main starts again with the MGL as its path
++		std::string mgl;
++		if (!menu_pick(host, &mgl)) return 1;
++		netplay_stop();
++		menu_mode = false;
++		rbf_path = getFullPath(mgl.c_str());
++		go_load_expected = true;
++	}
+ 	netplay_start();
+-	if (server)                                // wait for the download
++	if (server && !mm)                         // wait for the download
+ 	{
+ 		uint64_t t = now_ms();
+ 		struct stat st;
+@@ -1008,7 +1116,7 @@ int main(int argc, char **argv)
+ 		if (missing()) { printf("[harness] no game from the server\n"); return 1; }
+ 		netplay_poll();
+ 	}
+-	if (server && !host && !autojoin)          // pick the host's room
++	if (server && !host && !autojoin && !mm)   // pick the host's room
+ 	{
+ 		std::string rooms = std::string(getFullPath((std::string("games/") + sysdir + "/_Netplay/Rooms").c_str()));
+ 		std::string pick;
+@@ -1059,7 +1167,7 @@ int main(int argc, char **argv)
+ 	netplay_note_file("palette.pal", 3, 0);    // a custom palette must not start a session
+ 	if (gb2p) status6 = 0;
+ 	// the index byte Main sends: slot 1, extension number in bits 7:6 (GB2P "GBCGB BIN": .gb = 1)
+-	netplay_note_file(game.c_str(), gb2p ? 0x41 : 1, 1);
++	if (!mm) netplay_note_file(game.c_str(), gb2p ? 0x41 : 1, 1);   // (the pick's Main loads it)
+ 	// two games: game 2 into gb2; a join from a room loads only one file of it
+ 	bool from_room = server && !host && !autojoin;
+ 	if (two && !from_room)
+@@ -1103,6 +1211,7 @@ int main(int argc, char **argv)
+ 		// the timestamp joins the digest: both sides must send the host's
+ 		digest = (digest ^ timestamp) * 1099511628211ULL;
+ 	}
++	if (mm && go_load_expected) { printf("[harness] the pick never loaded the game\n"); gb_ok = false; }
+ 	printf("RESULT frames=%u stalls=%u reloads=%d timestamp=%u digest=%016llx\n", reached, fpga->stalls, reloads, timestamp, (unsigned long long)digest);
+ 	return (reached >= want && reloads == want_reloads && gb_ok) ? 0 : 1;
+ }
+-- 
+2.43.0
+

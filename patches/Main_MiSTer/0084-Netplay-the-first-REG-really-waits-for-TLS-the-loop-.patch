@@ -1,0 +1,43 @@
+From 175b81703b4dab851feddc5262ad72f0fe51ac31 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 24 Nov 2026 07:20:46 +0100
+Subject: [PATCH 084/106] Netplay: the first REG really waits for TLS (the
+ loop's time can be from before the session's start: no unsigned now -
+ t_made_), and the TLS meeting asks again while the server is starting
+---
+ support/netplay/netplay.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index d738670..8dba0c0 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -418,7 +418,13 @@ public:
+ 			std::string h = ms_.host;
+ 			uint16_t p = ms_.port;
+ 			std::thread([done, h, p] {
+-				http_request(h, p, "HEAD", "/", "", nullptr, nullptr, 1 << 16, nullptr);
++				// (again while nothing answers: the server may be starting)
++				uint64_t until = now_ms() + 3000;
++				do
++				{
++					if (http_request(h, p, "HEAD", "/", "", nullptr, nullptr, 1 << 16, nullptr) > 0 || http_tls_known(h, p)) break;
++					usleep(200000);
++				} while (now_ms() < until);
+ 				*done = true;
+ 			}).detach();
+ 		}
+@@ -442,7 +448,9 @@ public:
+ 			// (and h1 once the server is known over TLS: the lobby's requests meet it)
+ 			if (member_cached(ms_) != reg_ticket_ || (!reg_h1_ && http_tls_known(ms_.host, ms_.port))) build_reg();
+ 		}
+-		bool hold = !reg_h1_ && !*probed_ && now - t_made_ < 3000;   // (meeting it over TLS first, above)
++		// (meeting it over TLS first, above; now may be from before t_made_:
++		// the loop takes it before open_server, so no now - t_made_ here)
++		bool hold = !reg_h1_ && !*probed_ && now < t_made_ + 3000;
+ 		if (!hold && now - t_reg_ >= (registered_ ? 3000u : 1000u))
+ 		{
+ 			if (!reg_h1_ && http_tls_known(ms_.host, ms_.port)) build_reg();
+-- 
+2.43.0
+

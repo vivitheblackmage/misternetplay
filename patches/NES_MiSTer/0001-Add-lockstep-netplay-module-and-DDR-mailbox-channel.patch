@@ -1,7 +1,7 @@
-From 8769b50bd7b82836b00a3492fc86dc102cd55b8b Mon Sep 17 00:00:00 2001
+From 20cac56a030e97af3f1bc700d13eda3e45cd5358 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
-Date: Fri, 30 Oct 2026 18:30:57 +0000
-Subject: [PATCH 1/2] Add lockstep netplay module and DDR mailbox channel
+Date: Sat, 31 Oct 2026 19:43:08 +0100
+Subject: [PATCH 1/5] Add lockstep netplay module and DDR mailbox channel
 
 - rtl/netplay.sv: frame tick on emulated scanline, two-entry INPUT lookahead,
   pause request on missing input, LOCAL/CRC/STATUS posts, CTRL polling

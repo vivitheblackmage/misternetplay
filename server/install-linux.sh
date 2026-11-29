@@ -11,7 +11,12 @@
 # Settings, the key, the roms folder and catalog.txt live in /opt/netplay-server.
 # From the folder this runs in it also takes: roms/ (copied over, nothing is
 # deleted), and netplay-server.ini and catalog.txt when /opt/netplay-server has
-# none yet (so a server moved from another computer keeps its key).
+# none yet (so a server moved from another computer keeps its key); also bsx/
+# (the Satellaview town) and data/ (the members and the history) when it has
+# none of them yet (tools/make_pi_server.sh WITH_TOWN=1: a server moved with
+# its town and members), so the server's own are never replaced. A look/
+# folder (a logo and a heading font of the owner's, logo.* and heading.*) goes
+# to data/look in place of the ones there.
 # Log: journalctl -u netplay-server -f
 set -eu
 
@@ -46,6 +51,24 @@ install -m 0755 "$here/$bin" "$dir/netplay-server"
 for f in netplay-server.ini catalog.txt; do
 	[ -f "$here/$f" ] && [ ! -f "$dir/$f" ] && cp "$here/$f" "$dir/$f"
 done
+for d in bsx data; do
+	[ -d "$here/$d" ] || continue
+	if [ -e "$dir/$d" ]; then
+		echo "Kept $dir/$d as it is (the $d/ in this folder is not used)."
+	else
+		cp -r "$here/$d" "$dir/$d"
+		echo "Copied $d/ to $dir."
+	fi
+done
+if [ -d "$here/look" ]; then
+	mkdir -p "$dir/data/look"
+	for k in logo heading; do
+		ls "$here/look/$k".* >/dev/null 2>&1 || continue
+		rm -f "$dir/data/look/$k".*
+		cp "$here/look/$k".* "$dir/data/look/"
+		echo "The pages' $k: $(cd "$here/look" && ls "$k".*)."
+	done
+fi
 chown -R netplay:netplay "$dir"
 
 cat > "$unit" <<EOF

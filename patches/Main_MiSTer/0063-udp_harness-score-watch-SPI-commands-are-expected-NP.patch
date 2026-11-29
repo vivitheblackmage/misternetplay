@@ -1,0 +1,47 @@
+From 47bd41aaad122d9bcf241b51ea0f61069a05aaf7 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 22:44:31 +0100
+Subject: [PATCH 063/106] udp_harness: score watch SPI commands are expected;
+ NP_WAIT_MS for hand tests with a real MiSTer
+---
+ support/netplay/test/udp_harness.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/support/netplay/test/udp_harness.cpp b/support/netplay/test/udp_harness.cpp
+index 67c69a4..4b08d48 100644
+--- a/support/netplay/test/udp_harness.cpp
++++ b/support/netplay/test/udp_harness.cpp
+@@ -145,6 +145,8 @@ uint16_t spi_uio_cmd_cont(uint16_t cmd) { spi_cmd = cmd; spi_words = 0; timestam
+ uint16_t fpga_spi(uint16_t w) { if (spi_cmd == UIO_TIMESTAMP && spi_words < 2) timestamp |= (uint32_t)w << (16 * spi_words); spi_words++; return 0; }
+ void DisableIO()
+ {
++	// the score watch's commands (score.cpp: SCORE_SET 0x52, SCORE_GET 0x53) are fine
++	if (spi_cmd == 0x52 || spi_cmd == 0x53) return;
+ 	if (spi_cmd != UIO_TIMESTAMP || spi_words != 2) { printf("[harness] unexpected SPI command %d (%d words)\n", spi_cmd, spi_words); reloads += 100; }
+ 	else printf("[harness] timestamp %u\n", timestamp);
+ 	spi_cmd = -1;
+@@ -316,7 +318,10 @@ static int run_arcade(bool host, bool osd, uint32_t want)
+ 	uint64_t t0 = now_ms();
+ 	uint64_t dip_run = 0;
+ 	bool saved_ok = true;
+-	while (fpga->frame < want && now_ms() - t0 < 60000)
++	// NP_WAIT_MS: how long the session may take (default 60 s; a hand test with
++	// a real MiSTer joining needs longer)
++	uint64_t wait_ms = getenv("NP_WAIT_MS") ? strtoull(getenv("NP_WAIT_MS"), nullptr, 10) : 60000;
++	while (fpga->frame < want && now_ms() - t0 < wait_ms)
+ 	{
+ 		fpga->step(now_ms());
+ 		netplay_poll();
+@@ -950,7 +955,8 @@ int main(int argc, char **argv)
+ 	uint32_t status6_user = status6;
+ 
+ 	uint64_t t0 = now_ms();
+-	while (fpga->frame < want && now_ms() - t0 < 60000)
++	uint64_t wait_ms = getenv("NP_WAIT_MS") ? strtoull(getenv("NP_WAIT_MS"), nullptr, 10) : 60000;   // NP_WAIT_MS: a hand test
++	while (fpga->frame < want && now_ms() - t0 < wait_ms)
+ 	{
+ 		fpga->step(now_ms());
+ 		netplay_poll();
+-- 
+2.43.0
+

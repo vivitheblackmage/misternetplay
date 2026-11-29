@@ -1,0 +1,380 @@
+From badec9416bd328ad82dbb8b0d555901974b487f0 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 06:24:54 +0100
+Subject: [PATCH 090/106] BS-X radio: the tracker's rows on $3F51-$3F60, made
+ by Main
+
+When /bsx/radio/at says a song has rows, the radio's thread fetches them
+once from /bsx/radio/rows (at most 8 MiB; "NPMR" with 1-64 channels and
+exactly the rows its head says, else none and not asked again for that
+song).
+
+$3F51 + g answers channels 4g+1 to 4g+4 ("NPRW", 384 bytes, no packet
+header): the state (no rows, coming, here), the channels, the playing
+row's order, pattern and row, the time, 4 levels (a channel's last note at
+its volume, falling over 0.8 s), the title, and 16 rows with the playing
+one ninth.
+
+test_bsx_radio: a fake module of 4 channels and 600 rows (the window, the
+cells, the levels, the second group) and a rows file cut short.
+---
+ support/netplay/test/test_bsx_radio.cpp | 115 +++++++++++++++++++++++-
+ support/snes/bsx.cpp                    |   8 ++
+ support/snes/bsx_radio.cpp              | 110 ++++++++++++++++++++++-
+ support/snes/bsx_radio.h                |  19 ++++
+ 4 files changed, 246 insertions(+), 6 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_radio.cpp b/support/netplay/test/test_bsx_radio.cpp
+index 26def28..238c99d 100644
+--- a/support/netplay/test/test_bsx_radio.cpp
++++ b/support/netplay/test/test_bsx_radio.cpp
+@@ -105,11 +105,42 @@ static void test_decode()
+ 	CHECK(r.buffered() == 0, "garbage decoded to %zu samples", r.buffered());
+ }
+ 
+-// a fake server: /bsx/radio?key=k&st=1 sends the file and closes, anything
+-// else 404
++// a fake server: /bsx/radio?key=k&st=1 (2, 3) sends the file and closes,
++// anything else 404
+ static std::atomic<int> requests;
+ static std::string last_path;
+ 
++// station 2's module: 4 channels, 600 rows of 100 ms from the stream's first
++// frame (order i / 64, pattern 10 + that, row i % 64). Channel 1: C-4 (49),
++// instrument 1, volume 64, every 4 rows (F06 on the first); channel 2: E-4
++// at volume 32 every 8 rows from row 6; channel 3 nothing; channel 4: C-5
++// at row 5 and off at row 7. truncated: the head says 1000 rows.
++static std::string rows_file(bool truncated)
++{
++	const int ch = 4, n = 600, per = 8 + 5 * ch;
++	std::string b = "NPMR";
++	b += (char)ch;
++	b += std::string(3, '\0');
++	uint32_t count = truncated ? 1000 : n;
++	for (int i = 0; i < 4; i++) b += (char)(count >> (8 * i));
++	for (int i = 0; i < n; i++)
++	{
++		std::string r(per, '\0');
++		uint32_t ms = i * 100;
++		for (int k = 0; k < 4; k++) r[k] = (char)(ms >> (8 * k));
++		r[4] = (char)(i / 64);
++		r[5] = (char)(10 + i / 64);
++		r[6] = (char)(i % 64);
++		for (int c = 0; c < ch; c++) r[8 + c * 5 + 2] = (char)255;  // no volume
++		if (i % 4 == 0) { r[8] = 49; r[9] = 1; r[10] = 64; if (!i) { r[11] = 'F'; r[12] = 6; } }
++		if (i % 8 == 6) { r[13] = 53; r[14] = 2; r[15] = 32; }
++		if (i == 5) r[23] = 61;
++		if (i == 7) r[23] = (char)255;
++		b += r;
++	}
++	return b;
++}
++
+ static void serve(int ls, const std::string &mp3)
+ {
+ 	for (;;)
+@@ -122,14 +153,29 @@ static void serve(int ls, const std::string &mp3)
+ 		std::string line(req, strcspn(req, "\r"));
+ 		last_path = line;
+ 		requests++;
+-		if (line.find("GET /bsx/radio/at?key=k&st=1&t=") == 0)
++		if (line.find("GET /bsx/radio/at?key=k&st=2&t=") == 0 || line.find("GET /bsx/radio/at?key=k&st=3&t=") == 0)
++		{
++			// a module with rows, begun with the stream (station 3's rows are cut short)
++			std::string b = line.find("st=2&") != std::string::npos ? "NPRS1\t0123456789abcdef.mp3\t1795000000000\t60000\tMod Song\tTracker\trows\n"
++			                                : "NPRS1\tfedcba9876543210.mp3\t1795000000000\t60000\tBad Rows\tTracker\trows\n";
++			std::string h = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n" + b;
++			send(c, h.data(), h.size(), MSG_NOSIGNAL);
++		}
++		else if (line.find("GET /bsx/radio/rows?key=k&file=0123456789abcdef.mp3 ") == 0 ||
++		         line.find("GET /bsx/radio/rows?key=k&file=fedcba9876543210.mp3 ") == 0)
++		{
++			std::string h = "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n" + rows_file(line.find("file=f") != std::string::npos);
++			send(c, h.data(), h.size(), MSG_NOSIGNAL);
++		}
++		else if (line.find("GET /bsx/radio/at?key=k&st=1&t=") == 0)
+ 		{
+ 			// the song began a second before the stream's first frame
+ 			std::string b = "NPRS1\tabcdef0123456789.mp3\t1794999999000\t3030\tS\xc3\xa5ngen\tTest Band\t-\n";
+ 			std::string h = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n" + b;
+ 			send(c, h.data(), h.size(), MSG_NOSIGNAL);
+ 		}
+-		else if (line.find("GET /bsx/radio?key=k&st=1 HTTP/1.0") == 0)
++		else if (line.find("GET /bsx/radio?key=k&st=1 HTTP/1.0") == 0 || line.find("GET /bsx/radio?key=k&st=2 HTTP/1.0") == 0 ||
++		         line.find("GET /bsx/radio?key=k&st=3 HTTP/1.0") == 0)
+ 		{
+ 			std::string h = "HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nX-Radio-At: 1795000000000\r\n\r\n";
+ 			send(c, h.data(), h.size(), MSG_NOSIGNAL);
+@@ -238,16 +284,77 @@ static void test_player()
+ 	r.heard_head("HTTP/1.0 200 OK\r\nX-Radio-At: 1795000200000\r\n");
+ 	r.now(&n);
+ 	CHECK(n.clock_ms > 1795000090000LL && n.clock_ms < 1795000100000LL, "two streams in a row: %lld", n.clock_ms);
++	// an MP3's song has no rows: the tracker says so
++	std::vector<uint8_t> w = r.rows_packet(0, n);
++	CHECK(w.size() == 384 && !memcmp(w.data(), "NPRW", 4) && w[6] == 0, "no rows for an MP3: %zu bytes, state %d", w.size(), w.size() > 6 ? w[6] : -1);
+ 	r.stop();
+ 	r.now(&n);
+ 	CHECK(n.state == 0, "off after stop");
+ }
+ 
++// The tracker (I9 step B): the song's rows from /bsx/radio/rows, the window
++// of 16 around the row playing on $3F51 + the group, and the levels.
++static void test_rows()
++{
++	BsxRadio r("127.0.0.1", 47873, "k");
++	BsxRadio::Now n;
++	r.tune(2);
++	auto t0 = std::chrono::steady_clock::now();
++	while (r.buffered() < 44100 * 2 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
++		std::this_thread::sleep_for(std::chrono::milliseconds(20));
++	uint8_t s[1024];
++	for (int i = 0; i < 172; i++) r.sector(s);       // 254 + 171 * 256 = 44030 samples: 998 ms
++	std::vector<uint8_t> w;
++	for (int i = 0; i < 100; i++)
++	{
++		r.now(&n);
++		w = r.rows_packet(0, n);
++		if (w.size() == 384 && w[6] == 2) break;
++		std::this_thread::sleep_for(std::chrono::milliseconds(30));
++	}
++	CHECK(w.size() == 384 && !memcmp(w.data(), "NPRW", 4) && w[6] == 2 && w[7] == 4 && w[8] == 0, "the rows came: state %d, %d channels",
++	      w.size() > 7 ? w[6] : -1, w.size() > 7 ? w[7] : -1);
++	if (w.size() != 384) return;
++	CHECK(n.pos_ms >= 990 && n.pos_ms <= 1010 && w[9] == 0 && w[10] == 10 && w[11] == 9, "the row playing: order %d, pattern %d, row %d at %u ms",
++	      w[9], w[10], w[11], n.pos_ms);
++	CHECK((w[12] | w[13] << 8) == 0 && (w[14] | w[15] << 8) == 60 && !memcmp(w.data() + 20, "Mod Song ", 9), "the clock and title");
++	const uint8_t *rows = w.data() + 48;
++	CHECK(rows[8 * 21] == 9 && rows[0] == 1 && rows[15 * 21] == 16, "the window: rows %d, %d, %d", rows[0], rows[8 * 21], rows[15 * 21]);
++	// row 8 (line 7): channel 1's C-4 at 64; row 6 (line 5): channel 2's E-4 at 32; row 0 is not in the window
++	CHECK(!memcmp(rows + 7 * 21 + 1, "\x31\x01\x40\x00\x00", 5) && !memcmp(rows + 5 * 21 + 6, "\x35\x02\x20\x00\x00", 5), "the cells");
++	// the levels: channel 1's note 198 ms ago at 64 (24), channel 2's 398 ms ago at 32 (8), none, off
++	CHECK(w[16] >= 22 && w[16] <= 26 && w[17] >= 6 && w[17] <= 10 && !w[18] && !w[19], "the levels: %d %d %d %d", w[16], w[17], w[18], w[19]);
++	// channels 5-8 of 4: the rows without cells
++	std::vector<uint8_t> g1 = r.rows_packet(1, n);
++	bool empty = true;
++	for (int i = 0; i < 16; i++)
++		for (int k = 1; k < 21; k++) empty &= !g1[48 + i * 21 + k];
++	CHECK(g1[6] == 2 && g1[8] == 1 && g1[48 + 8 * 21] == 9 && empty && !g1[16] && !g1[17], "the second group of a 4-channel song");
++	// rows cut short (the head says more than came): none, and not asked again
++	r.tune(3);
++	t0 = std::chrono::steady_clock::now();
++	while (r.buffered() < 44100 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
++		std::this_thread::sleep_for(std::chrono::milliseconds(20));
++	r.sector(s);
++	int state = -1;
++	for (int i = 0; i < 100; i++)
++	{
++		r.now(&n);
++		w = r.rows_packet(0, n);
++		state = w[6];
++		if (n.rows && state != 1) break;
++		std::this_thread::sleep_for(std::chrono::milliseconds(30));
++	}
++	CHECK(n.rows && n.title == "Bad Rows" && state == 0, "rows cut short: state %d", state);
++	r.stop();
++}
++
+ int main()
+ {
+ 	test_decode();
+ 	test_stream();
+ 	test_player();
++	test_rows();
+ 	printf("%s test_bsx_radio: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
+ 	return failed ? 1 : 0;
+ }
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 33df2f9..9909c74 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -282,6 +282,14 @@ void snes_bsx_poll()
+ 				out = BsxRadio::packet(radio->station(), now);
+ 				return true;
+ 			}
++			// $3F51-$3F60: the tracker's rows, channels 4 at a time (Main's own)
++			if (lci >= 0x3F51 && lci < 0x3F51 + BsxRadio::ROWS_GROUPS) {
++				if (i || !radio) return false;
++				BsxRadio::Now now;
++				radio->now(&now);
++				out = radio->rows_packet(lci - 0x3F51, now);
++				return true;
++			}
+ 			if (n->file(lci, i, out)) {
+ 				if (lci == 0x0123 && i == 0 && radio_quiet) quiet_town(out);
+ 				return true;
+diff --git a/support/snes/bsx_radio.cpp b/support/snes/bsx_radio.cpp
+index 35bdad1..71ea46d 100644
+--- a/support/snes/bsx_radio.cpp
++++ b/support/snes/bsx_radio.cpp
+@@ -51,6 +51,10 @@ void BsxRadio::tune(int station)
+ 		std::lock_guard<std::mutex> g(song_m);
+ 		song = Song();
+ 		serial++;
++		rows_file.clear();
++		rows.clear();
++		rows_ch = 0;
++		rows_n = 0;
+ 	}
+ 	want_at = 0;
+ 	asked = 0;
+@@ -284,9 +288,47 @@ void BsxRadio::ask_song(int station, long long t)
+ 	s.artist = field_ok(f[5], 120);
+ 	s.rows = f[6] == "rows";
+ 	if (s.start <= 0 || s.start > CLOCK_MAX || s.len <= 0 || s.len > 24LL * 3600 * 1000) return;
++	bool want_rows;
++	{
++		std::lock_guard<std::mutex> g(song_m);
++		if (s.file != song.file || s.start != song.start) serial++;
++		song = s;
++		want_rows = s.rows && rows_file != s.file;
++	}
++	if (want_rows) get_rows(s.file);
++}
++
++static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++
++// the rows' file at most (a module of 64 channels and 20 minutes is under it)
++static const size_t ROWS_MAX = 8u << 20;
++
++// a song's rows from /bsx/radio/rows: "NPMR", the channels (1-64), 3 bytes,
++// the rows (u32 LE), then per row 8 bytes (its start in ms, order, pattern,
++// row, 1 byte) and 5 per channel; anything else is no rows
++void BsxRadio::get_rows(const std::string &file)
++{
++	std::string body;
++	int code = http_request(host, port, "GET", "/bsx/radio/rows?key=" + http_url_enc(key) + "&file=" + http_url_enc(file),
++	                        "", nullptr, &body, ROWS_MAX, [this] { return quit.load(); });
++	std::vector<uint8_t> d;
++	int ch = 0;
++	uint32_t n = 0;
++	if (code == 200 && body.size() >= 12 && !memcmp(body.data(), "NPMR", 4))
++	{
++		ch = (uint8_t)body[4];
++		n = rd32((const uint8_t *)body.data() + 8);
++		size_t per = 8 + 5 * (size_t)ch;
++		if (ch >= 1 && ch <= ROWS_GROUPS * 4 && n >= 1 && n <= (body.size() - 12) / per && body.size() == 12 + n * per)
++			d.assign(body.begin() + 12, body.end());
++	}
++	if (d.empty()) ch = 0, n = 0;
++	printf("BS-X radio: %s's rows: %u rows of %d channels\n", file.c_str(), n, ch);
+ 	std::lock_guard<std::mutex> g(song_m);
+-	if (s.file != song.file || s.start != song.start) serial++;
+-	song = s;
++	rows_file = file;                              // asked: not again for this song
++	rows.swap(d);
++	rows_ch = ch;
++	rows_n = n;
+ }
+ 
+ // fft: in place, n a power of two (radix 2)
+@@ -402,6 +444,70 @@ static void put_text(std::vector<uint8_t> &out, const std::string &s, size_t n)
+ 	for (; k < n; k++) out.push_back(' ');
+ }
+ 
++std::vector<uint8_t> BsxRadio::rows_packet(int group, const Now &n)
++{
++	std::vector<uint8_t> d { 'N', 'P', 'R', 'W', (uint8_t)(n.serial & 0xFF), (uint8_t)(n.serial >> 8), 0, 0,
++	                         (uint8_t)group, 0, 0, 0 };
++	for (uint32_t v : { n.pos_ms / 1000, n.len_ms / 1000 })
++	{
++		uint32_t s = v > 65535 ? 65535 : v;
++		d.push_back((uint8_t)s);
++		d.push_back((uint8_t)(s >> 8));
++	}
++	const size_t lv = d.size();
++	d.resize(lv + 4, 0);
++	put_text(d, n.title, 28);
++	const size_t at = d.size();
++	d.resize(at + 16 * 21, 0);
++	for (int i = 0; i < 16; i++) d[at + i * 21] = 255;
++	std::lock_guard<std::mutex> g(song_m);
++	if (!n.rows || n.file.empty()) return d;      // no rows for this song (or none playing)
++	if (rows_file != n.file) { d[6] = 1; return d; }
++	if (rows.empty()) return d;                    // asked, none came
++	d[6] = 2;
++	d[7] = (uint8_t)rows_ch;
++	const size_t per = 8 + 5 * (size_t)rows_ch;
++	// the row playing: the last that starts at or before the position
++	uint32_t lo = 0, hi = rows_n;
++	while (lo < hi)
++	{
++		uint32_t mid = lo + (hi - lo) / 2;
++		if (rd32(&rows[mid * per]) <= n.pos_ms) lo = mid + 1;
++		else hi = mid;
++	}
++	if (!lo) return d;
++	const uint32_t cur = lo - 1;
++	d[9] = rows[cur * per + 4];
++	d[10] = rows[cur * per + 5];
++	d[11] = rows[cur * per + 6];
++	for (int i = 0; i < 16; i++)
++	{
++		long long k = (long long)cur - 8 + i;
++		if (k < 0 || k >= (long long)rows_n) continue;
++		const uint8_t *row = &rows[(size_t)k * per];
++		uint8_t *o = &d[at + i * 21];
++		o[0] = row[6];
++		for (int c = 0; c < 4 && group * 4 + c < rows_ch; c++) memcpy(o + 1 + c * 5, row + 8 + (group * 4 + c) * 5, 5);
++	}
++	// a channel's level: its last note in the 64 rows before (a cut, off or
++	// fade: none), at its volume (none: 64), falling to nothing over 0.8 s
++	for (int c = 0; c < 4 && group * 4 + c < rows_ch; c++)
++	{
++		for (long long k = cur; k >= 0 && k > (long long)cur - 64; k--)
++		{
++			const uint8_t *row = &rows[(size_t)k * per];
++			const uint8_t *cell = row + 8 + (group * 4 + c) * 5;
++			if (!cell[0]) continue;
++			if (cell[0] > 120) break;
++			uint32_t dt = n.pos_ms - rd32(row);
++			int v = (cell[2] == 255 || cell[2] > 64 ? 64 : cell[2]) / 2;
++			d[lv + c] = (uint8_t)(dt >= 800 ? 0 : v * (int)(800 - dt) / 800);
++			break;
++		}
++	}
++	return d;
++}
++
+ std::vector<uint8_t> BsxRadio::packet(int station, const Now &n)
+ {
+ 	std::vector<uint8_t> d { 'N', 'P', 'R', 'P', (uint8_t)station, (uint8_t)n.state,
+diff --git a/support/snes/bsx_radio.h b/support/snes/bsx_radio.h
+index f3209e1..f097f66 100644
+--- a/support/snes/bsx_radio.h
++++ b/support/snes/bsx_radio.h
+@@ -64,6 +64,18 @@ public:
+ 	// the 65816 does not divide); 94 bytes, as the program reads them (a fast
+ 	// channel's file: no packet header, as the server's $3F42)
+ 	static std::vector<uint8_t> packet(int station, const Now &n);
++	// $3F51-$3F60, the tracker (the player's other look): channels 4g+1 to
++	// 4g+4 (g = the channel's offset from $3F51) of the song's rows around the
++	// one playing, from the server's /bsx/radio/rows (the thread fetches them
++	// once a song). "NPRW", the song's number (LE 16, as $3F50's), the state
++	// (0 no rows for this song, 1 coming, 2 here), the song's channels, g, the
++	// playing row's order, pattern and row, the seconds into the song and its
++	// length (LE 16), 4 levels (0-32: a channel's last note's volume, falling
++	// over 0.8 s), the title (28), then 16 rows with the playing one ninth:
++	// its row in the pattern (255: none) and per channel 5 bytes (note,
++	// instrument, volume, command, parameter as in the rows); 384 bytes
++	static const int ROWS_GROUPS = 16;             // 64 channels
++	std::vector<uint8_t> rows_packet(int group, const Now &n);
+ 
+ private:
+ 	void run(int station);
+@@ -99,6 +111,13 @@ private:
+ 	std::atomic<long long> want_at { 0 };
+ 	long long asked = 0;                           // main thread: when it last asked
+ 	void ask_song(int station, long long t);       // the thread
++	// the song's rows (song_m): the server's "NPMR" after its 12-byte head,
++	// checked; rows_file: the song they were asked for (once a song)
++	std::string rows_file;
++	std::vector<uint8_t> rows;
++	int rows_ch = 0;
++	uint32_t rows_n = 0;
++	void get_rows(const std::string &file);        // the thread
+ 
+ 	// the decoder (the thread's)
+ 	std::vector<uint8_t> in;                       // MP3 bytes not decoded yet
+-- 
+2.43.0
+

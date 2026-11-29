@@ -1,7 +1,7 @@
 From 11a4ab43557e001ddf9a9bc02afec71e71c216d4 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sun, 8 Nov 2026 17:51:58 +0100
-Subject: [PATCH 22/42] netplay: arcade detection and the core version read
+Subject: [PATCH 022/106] netplay: arcade detection and the core version read
  past the empty item jtframe strings have after the core name
 ---
  support/netplay/netplay.cpp          | 32 ++++++++++++++++++----------

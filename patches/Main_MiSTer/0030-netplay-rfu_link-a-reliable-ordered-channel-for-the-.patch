@@ -1,7 +1,7 @@
 From 68bbdaed654b5738f1087dd86657ffb7b5ba3943 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 10 Nov 2026 20:47:53 +0100
-Subject: [PATCH 30/42] netplay: rfu_link, a reliable ordered channel for the
+Subject: [PATCH 030/106] netplay: rfu_link, a reliable ordered channel for the
  wireless adapter's packets (T3w part 2)
 ---
  support/netplay/rfu_link.cpp           | 124 +++++++++++++++++++++++

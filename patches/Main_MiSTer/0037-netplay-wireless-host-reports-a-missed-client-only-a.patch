@@ -1,7 +1,7 @@
 From a25fd006a7f775700934303a29452f537924e0fb Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Wed, 11 Nov 2026 20:52:51 +0100
-Subject: [PATCH 37/42] netplay: wireless host reports a missed client only
+Subject: [PATCH 037/106] netplay: wireless host reports a missed client only
  after 250 ms and only the clients that did not ack (Pokemon communication
  error)
 ---

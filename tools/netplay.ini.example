@@ -10,8 +10,13 @@ peer=               ; join: the host's IP address. host: leave empty
 port=7845           ; UDP port. host: forward this port if playing over the internet
 delay=2             ; frames of input delay, 2-15. LAN: 2. Internet: 3-6. Host's value is used.
 server=             ; optional netplay-server (host[:port]): a lobby, no port forwarding at the players. peer= is then unused.
-                    ; Host opens a room; others join it from the folder _Netplay/Rooms in the file browser
+                    ; Host opens a room; others join it from the main menu's Netplay > Join
 key=                ; server: the key from netplay-server.ini
-name=               ; server: your name in the lobby, at most 16 letters (default MiSTer-xxxx)
+name=               ; server: your name in the lobby, at most 12 characters (default MiSTer-xxxx)
 direct=yes          ; server: no = always through the server (no direct connection between the MiSTers)
+notify=on           ; server: a notice in the main menu when a room opens (also switched first in Netplay > Join)
+member=on           ; server: a member card, this MiSTer's own key (netplay/member.key, made the first time): your name is yours alone on the server. off = none
+bsx=                ; Satellaview (BS-X): server (the default with server=), sd (SatData on the SD card) or off
+bsx_keep=off        ; Satellaview: on = a program downloaded from the town stays on the SD card (off: it lives in memory only)
+server_pin=         ; server: its TLS certificate's fingerprint, as its admin page shows it. Empty = kept the first time (netplay/servers.txt); a different one is refused
 file=               ; record/replay: empty = one file per game, netplay/<ROM name>.npr under /media/fat

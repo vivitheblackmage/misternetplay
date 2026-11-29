@@ -1,7 +1,7 @@
 From 925366ec99a10e3c631165bdc26ec9449ed4b217 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Thu, 12 Nov 2026 16:41:21 +0100
-Subject: [PATCH 39/42] netplay: wireless mailbox answer and event data carry
+Subject: [PATCH 039/106] netplay: wireless mailbox answer and event data carry
  {seq, index} (the core reads a word again until it has landed)
 ---
  support/netplay/rfu_mailbox.cpp | 12 +++++++++---

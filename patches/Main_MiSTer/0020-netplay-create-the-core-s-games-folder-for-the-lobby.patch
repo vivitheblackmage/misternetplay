@@ -1,7 +1,7 @@
 From 79c15ec63db522e7bbc3a9435b92fd91e1bb9bf8 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sat, 7 Nov 2026 19:00:51 +0100
-Subject: [PATCH 20/42] netplay: create the core's games folder for the lobby
+Subject: [PATCH 020/106] netplay: create the core's games folder for the lobby
  when it does not exist yet
 ---
  support/netplay/netplay.cpp          | 5 +++++

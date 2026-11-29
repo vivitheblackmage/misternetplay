@@ -1,7 +1,7 @@
 From c209b76a87b9a95fcceaeca2368e649a010183f9 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 10 Nov 2026 21:08:56 +0100
-Subject: [PATCH 32/42] netplay: T3w over real UDP: two MiSTers' GBA adapters
+Subject: [PATCH 032/106] netplay: T3w over real UDP: two MiSTers' GBA adapters
  pair (direct, server, relay only), find each other's room, connect and
  exchange data; no catalog check for GBA
 ---

@@ -194,8 +194,8 @@ func (s *ethSwitch) packet(k string, pkt []byte, now time.Time) []outgoing {
 }
 
 // controlSwitch: REG for an ao486 room (the fields are checked by control).
-func (r *relay) controlSwitch(id, role, name, local, core string, from *net.UDPAddr, now time.Time) []outgoing {
-	reply := func(text string) []outgoing { return []outgoing{{from, ctrlPrefix + text}} }
+func (r *relay) controlSwitch(id, role, name, local, core, answer string, from *net.UDPAddr, now time.Time) []outgoing {
+	reply := func(text string) []outgoing { return []outgoing{{from, ctrlPrefix + ctrlText(text)}} }
 	k := from.String()
 	var rm *room
 	if role == "host" {
@@ -206,6 +206,9 @@ func (r *relay) controlSwitch(id, role, name, local, core string, from *net.UDPA
 		if rm == nil {
 			if len(r.rooms) >= maxRooms {
 				return reply("ERR server full")
+			}
+			if r.roomsFrom(from, now) >= roomsPerAddr { // (limits.go: as other cores' rooms)
+				return reply("ERR too many rooms from your address")
 			}
 			rm = &room{id: id, created: now, core: core, md5: strings.Repeat("0", 32), game: "LAN", sw: newEthSwitch()}
 			r.rooms[id] = rm
@@ -220,7 +223,7 @@ func (r *relay) controlSwitch(id, role, name, local, core string, from *net.UDPA
 				rm.sw.remove(rm.host.addr.String())
 			}
 		}
-		rm.host = member{from, now, name, local}
+		rm.host = member{from, now, name, local, ""}
 	} else {
 		if id == "*" {
 			if b, ok := r.by[k]; ok && b.room.sw != nil {
@@ -253,7 +256,7 @@ func (r *relay) controlSwitch(id, role, name, local, core string, from *net.UDPA
 	if fresh {
 		log.Printf("room %s: %s in (%d)", rm.id, name, len(rm.sw.members))
 	}
-	out := reply(strings.Join([]string{"OK", role, "switch", rm.id}, "\t"))
+	out := reply(strings.Join([]string{"OK", role, "switch", rm.id}, "\t") + answer) // (a card's answer as other rooms', SPEC 7)
 	if fresh {
 		out = append(out, rm.sw.roster()...)
 	}

@@ -1,0 +1,556 @@
+From 66d504cbb1fe466602a1adac17faafd2ae8a81f4 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 29 Nov 2026 18:20:02 +0100
+Subject: [PATCH 105/106] Netplay: the server's version (a notice when it is
+ not an official release or not this one), fuzzing of what a server sends,
+ DDR3 writes bounded
+
+GET /version once a server when the lobby starts; a release Main (make NETPLAY_VERSION=) posts a notice when the server is a modified build, older (no /version) or of another version; T3 test_version_note. support/netplay/test/fuzz: libFuzzer harnesses with ASan and UBSan for the netplay packets, the town's /bsx answers (broadcast, room index, clock), a program's manifest, a score description, the radio's MP3 frames and modules (libxmp as the radio plays them). A program's .msu goes into DDR3 never past its size, whatever comes.
+---
+ Makefile                                   |  4 +-
+ support/netplay/netplay.cpp                | 22 ++++++++
+ support/netplay/test/.gitignore            |  1 +
+ support/netplay/test/Makefile              | 10 ++--
+ support/netplay/test/fuzz/.gitignore       | 17 +++++++
+ support/netplay/test/fuzz/Makefile         | 59 ++++++++++++++++++++++
+ support/netplay/test/fuzz/fuzz_bsx.cpp     | 20 ++++++++
+ support/netplay/test/fuzz/fuzz_mp3.cpp     | 23 +++++++++
+ support/netplay/test/fuzz/fuzz_program.cpp | 12 +++++
+ support/netplay/test/fuzz/fuzz_proto.cpp   | 13 +++++
+ support/netplay/test/fuzz/fuzz_score.cpp   | 13 +++++
+ support/netplay/test/fuzz/fuzz_xmp.cpp     | 48 ++++++++++++++++++
+ support/netplay/test/fuzz/run_all.sh       | 17 +++++++
+ support/netplay/test/fuzz/run_long.sh      | 16 ++++++
+ support/netplay/test/test_version_note.cpp | 29 +++++++++++
+ support/netplay/version_note.cpp           | 34 +++++++++++++
+ support/netplay/version_note.h             | 13 +++++
+ support/snes/bsx_program.cpp               |  6 ++-
+ 18 files changed, 352 insertions(+), 5 deletions(-)
+ create mode 100644 support/netplay/test/fuzz/.gitignore
+ create mode 100644 support/netplay/test/fuzz/Makefile
+ create mode 100644 support/netplay/test/fuzz/fuzz_bsx.cpp
+ create mode 100644 support/netplay/test/fuzz/fuzz_mp3.cpp
+ create mode 100644 support/netplay/test/fuzz/fuzz_program.cpp
+ create mode 100644 support/netplay/test/fuzz/fuzz_proto.cpp
+ create mode 100644 support/netplay/test/fuzz/fuzz_score.cpp
+ create mode 100644 support/netplay/test/fuzz/fuzz_xmp.cpp
+ create mode 100755 support/netplay/test/fuzz/run_all.sh
+ create mode 100755 support/netplay/test/fuzz/run_long.sh
+ create mode 100644 support/netplay/test/test_version_note.cpp
+ create mode 100644 support/netplay/version_note.cpp
+ create mode 100644 support/netplay/version_note.h
+
+diff --git a/Makefile b/Makefile
+index f1d6031..50fdfa0 100644
+--- a/Makefile
++++ b/Makefile
+@@ -65,7 +65,9 @@ LIBXMP_SRC = $(wildcard lib/libxmp/src/*.c) $(wildcard lib/libxmp/src/loaders/*.
+ LIBXMP_OBJ = $(LIBXMP_SRC:%.c=$(BUILDDIR)/%.c.o)
+ DEP	+= $(LIBXMP_SRC:%.c=$(BUILDDIR)/%.c.d)
+ 
+-DFLAGS	= $(INCLUDE) -D_7ZIP_ST -DPACKAGE_VERSION=\"1.3.3\" -DHAVE_LROUND -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_SYS_PARAM_H -DENABLE_64_BIT_WORDS=0 -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE -DVDATE=\"`date +"%y%m%d"`\"
++# the netplay release's version (tools/make_release.sh: make NETPLAY_VERSION=v0.8)
++NETPLAY_VERSION ?= dev
++DFLAGS	= $(INCLUDE) -DNETPLAY_VERSION=\"$(NETPLAY_VERSION)\" -D_7ZIP_ST -DPACKAGE_VERSION=\"1.3.3\" -DHAVE_LROUND -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_SYS_PARAM_H -DENABLE_64_BIT_WORDS=0 -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE -DVDATE=\"`date +"%y%m%d"`\"
+ CFLAGS	= $(DFLAGS) -Wall -Wextra -Wno-strict-aliasing -Wno-stringop-overflow -Wno-stringop-truncation -Wno-format-truncation -Wno-psabi -Wno-restrict -c
+ LFLAGS	= -lc -lstdc++ -lm -lrt $(IMLIB2_LIB) -Llib/bluetooth -lbluetooth -lpthread
+ 
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 2485833..c2b1e06 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -46,6 +46,7 @@
+ #include "../../menu.h"
+ #include "../../spi.h"
+ #include "md5.h"
++#include "version_note.h"
+ #include "member.h"
+ #include "menu_mgl.h"
+ #include "http_req.h"
+@@ -2607,6 +2608,27 @@ static bool any_arcade_room(const std::string &list)
+ static void *lobby_thread(void *)
+ {
+ 	std::string key = "key=" + url_enc(cfg.key[0] ? cfg.key : "-");
++	// the server's version, once a server (SPEC.md 7, Version): a release
++	// MiSTer tells its player when the server is not an official release, is
++	// older or of another version
++	{
++		static std::string checked;
++		if (checked != cfg.server)
++		{
++			checked = cfg.server;
++			char h[128];
++			uint16_t port;
++			split_hostport(cfg.server, cfg.port, h, sizeof(h), &port);
++			std::string body;
++			int code = http_request(h, port, "GET", "/version", "", nullptr, &body, 256, [] { return (bool)dl_quit; });
++			std::string note = version_note(netplay_version, code, body);
++			if (!note.empty() && !dl_quit)
++			{
++				printf("%s\n", note.c_str());
++				post_message(note.c_str());
++			}
++		}
++	}
+ 	if (!arc_lobby)
+ 	{
+ 		download_games(key);
+diff --git a/support/netplay/test/.gitignore b/support/netplay/test/.gitignore
+index 58203c0..e7f50b1 100644
+--- a/support/netplay/test/.gitignore
++++ b/support/netplay/test/.gitignore
+@@ -7,3 +7,4 @@ test_tls
+ test_menu_mgl
+ xmp-obj/
+ libxmp.a
++test_version_note
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 4c3b086..960c3a6 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -21,7 +21,8 @@ XMP      := libxmp.a
+ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
+ 
+ .PHONY: test clean
+-test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_program test_bsx_radio test_score test_member test_tls test_bsx_save udp_harness test_menu_mgl
++test: test_version_note test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_program test_bsx_radio test_score test_member test_tls test_bsx_save udp_harness test_menu_mgl
++	./test_version_note
+ 	./test_netplay
+ 	./test_bsx_feed
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_net
+@@ -157,6 +158,9 @@ test_tls: test_tls.cpp ../http_req.cpp ../http_req.h $(BEAR)
+ test_ne2000: test_ne2000.cpp ../ne2000.cpp ../ne2000.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_ne2000.cpp
+ 
++test_version_note: test_version_note.cpp ../version_note.cpp ../version_note.h
++	$(CXX) $(CXXFLAGS) -DNETPLAY_VERSION='"v0.8"' -o $@ test_version_note.cpp ../version_note.cpp
++
+ test_netplay: $(ENGINE) test_netplay.cpp $(HDRS)
+ 	$(CXX) $(CXXFLAGS) -o $@ $(ENGINE) test_netplay.cpp
+ 
+@@ -173,9 +177,9 @@ md5.o: $(ROOT)/lib/md5/md5.c
+ 
+ RFU := ../rfu.cpp ../rfu_mailbox.cpp ../rfu_link.cpp ../eth_link.cpp
+ SCORE := ../score.cpp ../score_logic.cpp ../http_req.cpp
+-udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h ../member.cpp ../member.h ../menu_mgl.cpp ../menu_mgl.h ../../snes/bsx_save.cpp ../../snes/bsx_save.h fake_bsx_bios.h udp_harness.cpp $(HDRS) md5.o $(MONO_O) $(BEAR)
++udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h ../version_note.cpp ../version_note.h ../member.cpp ../member.h ../menu_mgl.cpp ../menu_mgl.h ../../snes/bsx_save.cpp ../../snes/bsx_save.h fake_bsx_bios.h udp_harness.cpp $(HDRS) md5.o $(MONO_O) $(BEAR)
+ 	$(CXX) $(CXXFLAGS) -Wno-psabi -D_FILE_OFFSET_BITS=64 -I$(ROOT) -I$(ROOT)/lib/md5 -I$(MONO_DIR) $(BEAR_INC) \
+-	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../member.cpp ../menu_mgl.cpp ../../snes/bsx_save.cpp udp_harness.cpp md5.o $(MONO_O) $(BEAR) -lpthread
++	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../version_note.cpp ../member.cpp ../menu_mgl.cpp ../../snes/bsx_save.cpp udp_harness.cpp md5.o $(MONO_O) $(BEAR) -lpthread
+ 
+ clean:
+ 	rm -f test_menu_mgl test_bsx_feed test_bsx_net test_bsx_program test_bsx_radio test_score test_member test_tls test_bsx_save test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o $(MONO_O) $(BEAR) $(XMP)
+diff --git a/support/netplay/test/fuzz/.gitignore b/support/netplay/test/fuzz/.gitignore
+new file mode 100644
+index 0000000..215781c
+--- /dev/null
++++ b/support/netplay/test/fuzz/.gitignore
+@@ -0,0 +1,17 @@
++fuzz_proto
++fuzz_bsx
++fuzz_program
++fuzz_score
++fuzz_mp3
++fuzz_xmp
++corpus/
++art/
++bear/
++xmp/
++*.a
++*.o
++crash-*
++leak-*
++timeout-*
++oom-*
++fuzz-*.log
+diff --git a/support/netplay/test/fuzz/Makefile b/support/netplay/test/fuzz/Makefile
+new file mode 100644
+index 0000000..7309294
+--- /dev/null
++++ b/support/netplay/test/fuzz/Makefile
+@@ -0,0 +1,59 @@
++# Fuzzing what a server (or another player through it) sends a MiSTer:
++# libFuzzer with AddressSanitizer and UndefinedBehaviorSanitizer (clang).
++#   make            build the harnesses
++#   make run T=60   each for T seconds (their crashes in crash-*, stopping)
++# The corpora grow in corpus/<name>/ (not in git).
++CXX      := clang++
++CC       := clang
++SAN      := -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined
++CXXFLAGS := -std=gnu++14 -O1 -g $(SAN)
++ROOT     := ../../../..
++NP       := ../..
++SNES     := ../../../snes
++BEAR_DIR := $(ROOT)/lib/bearssl
++BEAR_SRC := $(wildcard $(BEAR_DIR)/src/*.c $(BEAR_DIR)/src/*/*.c)
++BEAR_OBJ := $(patsubst $(BEAR_DIR)/src/%.c,bear/%.o,$(BEAR_SRC))
++XMP_DIR  := $(ROOT)/lib/libxmp
++XMP_SRC  := $(wildcard $(XMP_DIR)/src/*.c $(XMP_DIR)/src/loaders/*.c)
++XMP_OBJ  := $(patsubst $(XMP_DIR)/src/%.c,xmp/%.o,$(XMP_SRC))
++MONO     := $(ROOT)/lib/monocypher
++ALL      := fuzz_proto fuzz_bsx fuzz_program fuzz_score fuzz_mp3 fuzz_xmp
++T        ?= 60
++
++.PHONY: all run clean
++all: $(ALL)
++
++bear/%.o: $(BEAR_DIR)/src/%.c
++	@mkdir -p $(dir $@)
++	$(CC) -O1 -w -I$(BEAR_DIR)/inc -I$(BEAR_DIR)/src -c -o $@ $<
++libbear.a: $(BEAR_OBJ)
++	rm -f $@; ar rcs $@ $^
++# libxmp with the sanitizers and coverage: its loaders are what a module reaches
++xmp/%.o: $(XMP_DIR)/src/%.c
++	@mkdir -p $(dir $@)
++	$(CC) -O1 -g -w -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -DLIBXMP_STATIC -DLIBXMP_NO_DEPACKERS -DLIBXMP_NO_PROWIZARD -D_REENTRANT -DHAVE_POWF -I$(XMP_DIR)/include -I$(XMP_DIR)/src -c -o $@ $<
++libxmp.a: $(XMP_OBJ)
++	rm -f $@; ar rcs $@ $^
++mono.o: $(MONO)/monocypher.c
++	$(CC) -O1 -c -o $@ $<
++mono-ed.o: $(MONO)/monocypher-ed25519.c
++	$(CC) -O1 -I$(MONO) -c -o $@ $<
++
++fuzz_proto: fuzz_proto.cpp $(NP)/netplay_proto.cpp
++	$(CXX) $(CXXFLAGS) -o $@ $^
++fuzz_bsx: fuzz_bsx.cpp $(SNES)/bsx_net.cpp $(NP)/http_req.cpp $(NP)/member.cpp mono.o mono-ed.o libbear.a
++	$(CXX) $(CXXFLAGS) -I$(MONO) -I$(BEAR_DIR)/inc -o $@ $^ -lpthread
++fuzz_program: fuzz_program.cpp $(SNES)/bsx_program.cpp $(NP)/http_req.cpp libbear.a
++	$(CXX) $(CXXFLAGS) -I$(BEAR_DIR)/inc -o $@ $^ -lpthread
++fuzz_score: fuzz_score.cpp $(NP)/score_logic.cpp
++	$(CXX) $(CXXFLAGS) -o $@ $^
++fuzz_mp3: fuzz_mp3.cpp
++	$(CXX) $(CXXFLAGS) -o $@ $^
++fuzz_xmp: fuzz_xmp.cpp libxmp.a
++	$(CXX) $(CXXFLAGS) -o $@ $^ -lm
++
++run: all
++	@for f in $(ALL); do mkdir -p corpus/$$f; echo "== $$f"; ./$$f -max_total_time=$(T) -max_len=65536 -rss_limit_mb=2048 -timeout=10 -print_final_stats=1 corpus/$$f 2>&1 | grep -E 'ERROR|SUMMARY|crash-|Done|stat::number_of_executed_units|cov:' | tail -4 || exit 1; done
++
++clean:
++	rm -rf $(ALL) bear xmp libbear.a libxmp.a mono.o mono-ed.o crash-* leak-* timeout-* oom-*
+diff --git a/support/netplay/test/fuzz/fuzz_bsx.cpp b/support/netplay/test/fuzz/fuzz_bsx.cpp
+new file mode 100644
+index 0000000..def2e08
+--- /dev/null
++++ b/support/netplay/test/fuzz/fuzz_bsx.cpp
+@@ -0,0 +1,20 @@
++// fuzz_bsx: what the server's /bsx answers hold (bsx_net.cpp): the broadcast
++// body, the room index (the matchmaker), /bsx/clock's answer. The first byte
++// picks which.
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include "../../../snes/bsx_net.h"
++
++extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
++{
++	if (size < 1) return 0;
++	std::string s((const char *)data + 1, size - 1);
++	switch (data[0] % 3)
++	{
++	case 0: { uint32_t v = 0; BsxFiles f; bsx_parse(s, &v, &f); break; }
++	case 1: { BsxRooms r = bsx_room_index(s); (void)r; break; }
++	case 2: { long long ms = 0; int off = 0; bsx_clock_parse(s, &ms, &off); break; }
++	}
++	return 0;
++}
+diff --git a/support/netplay/test/fuzz/fuzz_mp3.cpp b/support/netplay/test/fuzz/fuzz_mp3.cpp
+new file mode 100644
+index 0000000..80008ab
+--- /dev/null
++++ b/support/netplay/test/fuzz/fuzz_mp3.cpp
+@@ -0,0 +1,23 @@
++// fuzz_mp3: the radio's MP3 frames from the server (dr_mp3's frame decoder,
++// as bsx_radio.cpp decode() calls it on whatever comes).
++#include <cstddef>
++#include <cstdint>
++#define DR_MP3_IMPLEMENTATION
++#define DR_MP3_NO_STDIO
++#include "../../../../lib/dr_mp3/dr_mp3.h"
++
++extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
++{
++	drmp3dec dec;
++	drmp3dec_init(&dec);
++	drmp3d_sample_t pcm[DRMP3_MAX_SAMPLES_PER_FRAME];
++	size_t used = 0;
++	while (used < size)
++	{
++		drmp3dec_frame_info info;
++		drmp3dec_decode_frame(&dec, data + used, (int)(size - used), pcm, &info);
++		if (!info.frame_bytes) break;
++		used += info.frame_bytes;
++	}
++	return 0;
++}
+diff --git a/support/netplay/test/fuzz/fuzz_program.cpp b/support/netplay/test/fuzz/fuzz_program.cpp
+new file mode 100644
+index 0000000..51dc2f3
+--- /dev/null
++++ b/support/netplay/test/fuzz/fuzz_program.cpp
+@@ -0,0 +1,12 @@
++// fuzz_program: a program's manifest from the server (bsx_program.cpp).
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include "../../../snes/bsx_program.h"
++
++extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
++{
++	BsxProgramManifest m;
++	bsx_program_manifest(std::string((const char *)data, size), &m);
++	return 0;
++}
+diff --git a/support/netplay/test/fuzz/fuzz_proto.cpp b/support/netplay/test/fuzz/fuzz_proto.cpp
+new file mode 100644
+index 0000000..444e78d
+--- /dev/null
++++ b/support/netplay/test/fuzz/fuzz_proto.cpp
+@@ -0,0 +1,13 @@
++// fuzz_proto: the netplay packet decoder (netplay_proto.cpp decode), which
++// reads every packet from the other player and from the server's relay.
++#include <cstddef>
++#include <cstdint>
++#include "../../netplay_proto.h"
++
++extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
++{
++	netplay::Packet p;
++	netplay::decode(data, size, &p, false);
++	netplay::decode(data, size, &p, true);
++	return 0;
++}
+diff --git a/support/netplay/test/fuzz/fuzz_score.cpp b/support/netplay/test/fuzz/fuzz_score.cpp
+new file mode 100644
+index 0000000..37bbbf9
+--- /dev/null
++++ b/support/netplay/test/fuzz/fuzz_score.cpp
+@@ -0,0 +1,13 @@
++// fuzz_score: a game's score description from the server (score_logic.cpp).
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include "../../score_logic.h"
++
++extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
++{
++	ScoreDef d;
++	std::string why;
++	score_parse(std::string((const char *)data, size), &d, &why);
++	return 0;
++}
+diff --git a/support/netplay/test/fuzz/fuzz_xmp.cpp b/support/netplay/test/fuzz/fuzz_xmp.cpp
+new file mode 100644
+index 0000000..775c430
+--- /dev/null
++++ b/support/netplay/test/fuzz/fuzz_xmp.cpp
+@@ -0,0 +1,48 @@
++// fuzz_xmp: a music module from the server, as bsx_radio.cpp play_module()
++// takes it: libxmp tests, loads and plays it, and the tracker's rows are read
++// from its patterns and tracks (with the radio's own checks).
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++#define LIBXMP_STATIC
++#include "../../../../lib/libxmp/include/xmp.h"
++
++extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
++{
++	struct xmp_test_info ti;
++	xmp_test_module_from_memory(data, (long)size, &ti);
++	xmp_context c = xmp_create_context();
++	if (!c) return 0;
++	if (xmp_load_module_from_memory(c, data, (long)size) == 0)
++	{
++		if (xmp_start_player(c, 44100, 0) == 0)
++		{
++			struct xmp_module_info mi;
++			xmp_get_module_info(c, &mi);
++			const struct xmp_module *m = mi.mod;
++			int ch = m->chn < 1 ? 1 : m->chn > 32 ? 32 : m->chn;
++			unsigned sink = 0;
++			for (int f = 0; f < 64; f++)
++			{
++				if (xmp_play_frame(c) != 0) break;
++				struct xmp_frame_info fi;
++				xmp_get_frame_info(c, &fi);
++				if (fi.pattern >= 0 && fi.pattern < m->pat && fi.row >= 0 && fi.row < m->xxp[fi.pattern]->rows)
++					for (int k = 0; k < ch && k < m->chn; k++)
++					{
++						int tr = m->xxp[fi.pattern]->index[k];
++						if (tr < 0 || tr >= m->trk || fi.row >= m->xxt[tr]->rows) continue;
++						const struct xmp_event &e = m->xxt[tr]->event[fi.row];
++						sink += e.note + e.ins + e.vol + e.fxt + e.fxp;
++					}
++				const int16_t *s = (const int16_t *)fi.buffer;
++				for (int i = 0; i < fi.buffer_size / 2; i++) sink += (unsigned)s[i];
++			}
++			(void)sink;
++			xmp_end_player(c);
++		}
++		xmp_release_module(c);
++	}
++	xmp_free_context(c);
++	return 0;
++}
+diff --git a/support/netplay/test/fuzz/run_all.sh b/support/netplay/test/fuzz/run_all.sh
+new file mode 100755
+index 0000000..f79eb93
+--- /dev/null
++++ b/support/netplay/test/fuzz/run_all.sh
+@@ -0,0 +1,17 @@
++#!/usr/bin/env bash
++# run_all.sh [seconds]: every harness at once for that long (default 600);
++# a crash's input lands in art/<harness>-crash-*; prints each one's end.
++cd "$(dirname "$0")"
++t=${1:-600}
++mkdir -p art
++for f in fuzz_proto fuzz_bsx fuzz_program fuzz_score fuzz_mp3 fuzz_xmp; do
++	mkdir -p corpus/$f
++	./$f -max_total_time=$t -max_len=65536 -rss_limit_mb=2048 -timeout=10 -print_final_stats=1 \
++		-artifact_prefix=art/$f- corpus/$f > art/$f.log 2>&1 &
++done
++wait
++for f in fuzz_proto fuzz_bsx fuzz_program fuzz_score fuzz_mp3 fuzz_xmp; do
++	echo "== $f: $(grep -E 'stat::number_of_executed_units' art/$f.log | sed 's/.*: *//') runs, cov $(grep -oE 'cov: [0-9]+' art/$f.log | tail -1)"
++	grep -E '^==[0-9]+==ERROR|SUMMARY|Test unit written' art/$f.log | head -4
++done
++ls art/ | grep -E 'crash|leak|timeout|oom' || echo "no crashes"
+diff --git a/support/netplay/test/fuzz/run_long.sh b/support/netplay/test/fuzz/run_long.sh
+new file mode 100755
+index 0000000..2d392f8
+--- /dev/null
++++ b/support/netplay/test/fuzz/run_long.sh
+@@ -0,0 +1,16 @@
++#!/usr/bin/env bash
++# run_long.sh [seconds]: the third-party decoders (libxmp, dr_mp3) longer,
++# four workers each, small inputs first (the corpus' big ones only later)
++cd "$(dirname "$0")"
++t=${1:-1800}
++mkdir -p art
++for f in fuzz_xmp fuzz_mp3; do
++	./$f -max_total_time=$t -max_len=16384 -len_control=200 -rss_limit_mb=2048 -timeout=10 -fork=4 -ignore_crashes=1 \
++		-artifact_prefix=art/$f- corpus/$f > art/$f-long.log 2>&1 &
++done
++wait
++for f in fuzz_xmp fuzz_mp3; do
++	echo "== $f: $(grep -oE 'exec/s: [0-9]+' art/$f-long.log | tail -1), $(grep -oE 'cov: [0-9]+' art/$f-long.log | tail -1), crashes: $(grep -oE 'crashes: [0-9]+' art/$f-long.log | tail -1)"
++	grep -E '^==[0-9]+==ERROR|SUMMARY' art/$f-long.log | head -4
++done
++ls art/ | grep -E 'crash|leak|timeout|oom' || echo "no crashes"
+diff --git a/support/netplay/test/test_version_note.cpp b/support/netplay/test/test_version_note.cpp
+new file mode 100644
+index 0000000..edf17cc
+--- /dev/null
++++ b/support/netplay/test/test_version_note.cpp
+@@ -0,0 +1,29 @@
++// T3: what a release MiSTer says of the server's version (SPEC.md 7, Version).
++#include <cstdio>
++#include <string>
++#include "../version_note.h"
++
++static int fails = 0, checks = 0;
++static void check(bool ok, const char *what)
++{
++	checks++;
++	if (!ok) { fails++; printf("FAIL %s\n", what); }
++}
++
++int main()
++{
++	check(version_note("dev", 404, "") == "", "a developer's MiSTer: nothing");
++	check(version_note("v0.8", -1, "") == "", "no answer: nothing here");
++	check(version_note("v0.8", 200, "netplay-server v0.8 release\n") == "", "the same release: nothing");
++	check(version_note("v0.8", 200, "netplay-server v0.8 release\r\n") == "", "a line end of two");
++	check(version_note("v0.8", 404, "").find("older than this MiSTer (v0.8)") != std::string::npos, "an older server (no /version)");
++	check(version_note("v0.8", 200, "netplay-server dev modified\n").find("modified build") != std::string::npos, "a modified build");
++	check(version_note("v0.8", 200, "netplay-server v0.8 modified\n").find("modified build") != std::string::npos, "the same version, modified");
++	check(version_note("v0.8", 200, "netplay-server v0.9 release\n") == "Netplay: server v0.9, this MiSTer v0.8: versions differ", "another release");
++	check(version_note("v0.8", 200, "hello\n").find("does not say its version") != std::string::npos, "not an answer");
++	check(version_note("v0.8", 200, "netplay-server v0.8\x1b[2J release\n").find("does not say its version") != std::string::npos, "a version with control characters");
++	check(version_note("v0.8", 200, "netplay-server " + std::string(40, '9') + " release\n").find("does not say its version") != std::string::npos, "a version too long");
++	check(netplay_version && *netplay_version, "this Main's version");
++	printf("%s test_version_note: %d checks, %d failed\n", fails ? "FAIL" : "PASS", checks, fails);
++	return fails ? 1 : 0;
++}
+diff --git a/support/netplay/version_note.cpp b/support/netplay/version_note.cpp
+new file mode 100644
+index 0000000..02ea2cf
+--- /dev/null
++++ b/support/netplay/version_note.cpp
+@@ -0,0 +1,34 @@
++#include "version_note.h"
++#include <cctype>
++#include <cstring>
++
++#ifndef NETPLAY_VERSION
++#define NETPLAY_VERSION "dev"
++#endif
++const char *const netplay_version = NETPLAY_VERSION;
++
++// a version as a server gives it: letters, digits, '.', '-', at most 16
++static bool clean_version(const std::string &v)
++{
++	if (v.empty() || v.size() > 16) return false;
++	for (unsigned char c : v)
++		if (!isalnum(c) && c != '.' && c != '-') return false;
++	return true;
++}
++
++std::string version_note(const char *mine, int code, const std::string &body)
++{
++	if (!mine || !strcmp(mine, "dev") || code == -1) return "";
++	if (code != 200) return std::string("Netplay: the server is older than this MiSTer (") + mine + "): update it";
++	std::string line = body.substr(0, body.find('\n'));
++	if (!line.empty() && line.back() == '\r') line.pop_back();
++	const std::string head = "netplay-server ";
++	size_t sp = line.find(' ', head.size());
++	if (line.compare(0, head.size(), head) || sp == std::string::npos)
++		return "Netplay: the server does not say its version: not an official release";
++	std::string ver = line.substr(head.size(), sp - head.size()), kind = line.substr(sp + 1);
++	if (!clean_version(ver)) return "Netplay: the server does not say its version: not an official release";
++	if (kind != "release") return "Netplay: the server is a modified build, not an official release";
++	if (ver != mine) return "Netplay: server " + ver + ", this MiSTer " + mine + ": versions differ";
++	return "";
++}
+diff --git a/support/netplay/version_note.h b/support/netplay/version_note.h
+new file mode 100644
+index 0000000..6d2b2d1
+--- /dev/null
++++ b/support/netplay/version_note.h
+@@ -0,0 +1,13 @@
++#ifndef NETPLAY_VERSION_NOTE_H
++#define NETPLAY_VERSION_NOTE_H
++// The server's version (SPEC.md 7, Version): what GET /version says of it.
++#include <string>
++
++extern const char *const netplay_version;   // this Main's ("dev" unless a release built it)
++
++// version_note: the notice for a player, "" for none: a release MiSTer (mine
++// not "dev") tells when the server is not an official release, older (no
++// /version: its code not 200), or of another version. code -1 (no answer):
++// none here.
++std::string version_note(const char *mine, int code, const std::string &body);
++#endif
+diff --git a/support/snes/bsx_program.cpp b/support/snes/bsx_program.cpp
+index 83824db..22e7d64 100644
+--- a/support/snes/bsx_program.cpp
++++ b/support/snes/bsx_program.cpp
+@@ -205,9 +205,13 @@ uint64_t BsxProgramGet::ddr_offset(uint32_t phys, uint64_t off)
+ 	return off + ((phys < 0x22000000u && (uint64_t)phys + off >= 0x22000000u) ? 0x800000u : 0);
+ }
+ 
+-// d (n bytes at off of the .msu) into DDR3, split at the gap
++// d (n bytes at off of the .msu) into DDR3, split at the gap; never past the
++// .msu's size, the place snes.cpp mapped for it (whatever a server sends)
+ void BsxProgramGet::ddr_copy(uint64_t off, const char *d, size_t n)
+ {
++	const uint64_t size = msu_ >= 0 ? files_[msu_].size : 0;
++	if (off >= size) return;
++	if (n > size - off) n = (size_t)(size - off);
+ 	while (n)
+ 	{
+ 		size_t seg = n;
+-- 
+2.43.0
+

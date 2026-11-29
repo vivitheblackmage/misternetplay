@@ -1,0 +1,151 @@
+From 3294d75d1faed48591bb15ad88ffd12237cd9934 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 11:26:49 +0100
+Subject: [PATCH 07/14] BS-X receiver: status and data readers independent (the
+ BIOS reads all statuses first); T2x in the BIOS's order
+---
+ rtl/chip/BSX/BSX_BS.vhd | 16 ++--------
+ sim/bsx_t2.py           | 65 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 68 insertions(+), 13 deletions(-)
+
+diff --git a/rtl/chip/BSX/BSX_BS.vhd b/rtl/chip/BSX/BSX_BS.vhd
+index b940bf7..07e943a 100644
+--- a/rtl/chip/BSX/BSX_BS.vhd
++++ b/rtl/chip/BSX/BSX_BS.vhd
+@@ -16,7 +16,9 @@ library work;
+ -- ($2189/$218F) empties that stream's queue and counts its generation up, so
+ -- frames Main sent for the old channel are dropped. Channel 0 stays the time.
+ -- $218A/$2190 is the number of frames whose status has not been read (at most
+--- 127); an empty queue reads 0, which the BIOS treats as weak reception.
++-- 127); an empty queue reads 0, which the BIOS treats as weak reception. The
++-- status and the data bytes are read independently (the BIOS reads all
++-- statuses of a batch first, then all data), as Snes9x does.
+ entity BS is
+ 	port(
+ 		CLK			: in std_logic;
+@@ -209,7 +211,6 @@ begin
+ 	process( RST_N, CLK)
+ 		variable NEW_STREAM1_CHANNEL		: std_logic_vector(13 downto 0);
+ 		variable NEW_STREAM2_CHANNEL		: std_logic_vector(13 downto 0);
+-		variable D : unsigned(7 downto 0);
+ 	begin
+ 		if RST_N = '0' then
+ 			R14 <= (others => '0');
+@@ -364,12 +365,6 @@ begin
+ 									if STREAM1.WR /= STREAM1.ST then
+ 										STREAM1.ST <= STREAM1.ST + 1;
+ 										STREAM1.STATUS <= STREAM1.STATUS or Q1_Q;
+-										-- the data reader is behind this frame: it continues with it
+-										D := STREAM1.ST - STREAM1.DT;
+-										if D /= 0 and D <= 128 then
+-											STREAM1.DT <= STREAM1.ST;
+-											STREAM1.DT_BYTE <= (others => '0');
+-										end if;
+ 									end if;
+ 								else
+ 									STREAM1.QUEUE <= STREAM1.QUEUE - 1;
+@@ -407,11 +402,6 @@ begin
+ 									if STREAM2.WR /= STREAM2.ST then
+ 										STREAM2.ST <= STREAM2.ST + 1;
+ 										STREAM2.STATUS <= STREAM2.STATUS or Q2_Q;
+-										D := STREAM2.ST - STREAM2.DT;
+-										if D /= 0 and D <= 128 then
+-											STREAM2.DT <= STREAM2.ST;
+-											STREAM2.DT_BYTE <= (others => '0');
+-										end if;
+ 									end if;
+ 								else
+ 									STREAM2.QUEUE <= STREAM2.QUEUE - 1;
+diff --git a/sim/bsx_t2.py b/sim/bsx_t2.py
+index 5784229..88fc8f4 100644
+--- a/sim/bsx_t2.py
++++ b/sim/bsx_t2.py
+@@ -18,6 +18,8 @@ Cases:
+           then from the first again
+   switch  the program reads 0x121 for a while, then tunes 0x123: after the
+           switch only 0x123's packets, starting at a packet start
++  bios    the BIOS's order (rom 0x430B): count = $218A (at most 20), all the
++          statuses, then all the data
+ """
+ import os, shutil, subprocess, sys, tempfile
+ 
+@@ -70,6 +72,57 @@ def program(ch1, ch2=None, switch_after=0):
+     return rom
+ 
+ 
++def program_bios(ch):
++    """Reads like the BIOS (rom 0x430B): count = $218A (at most 20), then all
++    the statuses, then all the data. Log per batch: count, statuses, data."""
++    c = bytearray()
++    def emit(*b): c.extend(b)
++    emit(0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0xFF, 0x1F, 0x9A)
++    emit(0xA9, ch & 0xFF, 0x8D, 0x88, 0x21, 0xA9, ch >> 8, 0x8D, 0x89, 0x21)
++    emit(0xA9, 0x01, 0x8D, 0x8B, 0x21, 0x8D, 0x8C, 0x21)
++    emit(0xA0, LOG & 0xFF, LOG >> 8)                     # LDY #LOG
++    loop = 0x8000 + len(c)
++    emit(0xAD, 0x8A, 0x21)                               # LDA $218A
++    emit(0xF0, 0x100 - 5)                                # BEQ loop
++    emit(0xC9, 20, 0x90, 0x02, 0xA9, 20)                 # CMP #20; BCC +2; LDA #20
++    emit(0x85, 0x10, 0x85, 0x11)                         # STA $10; STA $11
++    emit(0x99, 0x00, 0x00, 0xC8)                         # STA $0000,Y; INY   (count)
++    st = 0x8000 + len(c)
++    emit(0xAD, 0x8B, 0x21, 0x99, 0x00, 0x00, 0xC8)       # LDA $218B; STA $0000,Y; INY
++    emit(0xC6, 0x10)                                     # DEC $10
++    emit(0xD0, (st - (0x8000 + len(c) + 2)) & 0xFF)      # BNE st
++    outer = 0x8000 + len(c)
++    emit(0xA2, 22, 0x00)                                 # LDX #22
++    inner = 0x8000 + len(c)
++    emit(0xAD, 0x8C, 0x21, 0x99, 0x00, 0x00, 0xC8, 0xCA) # LDA $218C; STA $0000,Y; INY; DEX
++    emit(0xD0, (inner - (0x8000 + len(c) + 2)) & 0xFF)   # BNE inner
++    emit(0xC6, 0x11)                                     # DEC $11
++    emit(0xD0, (outer - (0x8000 + len(c) + 2)) & 0xFF)   # BNE outer
++    emit(0xC0, (LOG_END - 500) & 0xFF, (LOG_END - 500) >> 8)   # CPY #LOG_END-500 (room for a batch)
++    emit(0x90, (loop - (0x8000 + len(c) + 2)) & 0xFF)    # BCC loop
++    emit(0x80, 0xFE)
++    rom = program(ch)
++    rom[0:0x400] = b'\xff' * 0x400
++    rom[0:len(c)] = c
++    return rom
++
++
++def batches_to_frames(log):
++    """The BIOS-order log as status+22-byte frames."""
++    out, i = bytearray(), 0
++    while i < len(log) and log[i]:
++        n = log[i]
++        if n > 20 or i + 1 + n * 23 > len(log):
++            break
++        sts = log[i + 1:i + 1 + n]
++        dat = log[i + 1 + n:i + 1 + n * 23]
++        for k in range(n):
++            out.append(sts[k])
++            out += dat[k * 22:(k + 1) * 22]
++        i += 1 + n * 23
++    return bytes(out)
++
++
+ def data(size, seed):
+     return bytes((seed * 31 + i * 7 + (i >> 8)) & 0xFF for i in range(size))
+ 
+@@ -155,6 +208,18 @@ def main():
+               'sizes %s' % [len(p) for p in pk])
+         check('seq: start/end flags', bad == 0, '%d bad' % bad)
+ 
++    # bios: the BIOS's order (all statuses of a batch, then all data), files larger than a batch
++    f = {(0x122, 0): data(330, 7), (0x122, 1): data(2000, 8)}
++    log, err = run('bios', f, program_bios(0x122), 200, tmp)
++    if log is None:
++        check('bios order: the sim ran', False, err)
++    else:
++        pk, bad, fr, _ = packets(batches_to_frames(log))
++        want = [padded(f[(0x122, i % 2)]) for i in range(len(pk))]
++        check('bios order: packets', len(pk) >= 4, '%d packets, %d frames' % (len(pk), fr))
++        check('bios order: files in order', pk == want, 'sizes %s' % [len(p) for p in pk])
++        check('bios order: start/end flags', bad == 0, '%d bad' % bad)
++
+     # switch: 0x121 for 23*40 bytes of log, then 0x123
+     f = {(0x121, 0): data(20000, 5), (0x123, 0): data(44, 6)}
+     log, err = run('switch', f, program(0x121, 0x123, 23 * 40), 200, tmp)
+-- 
+2.43.0
+

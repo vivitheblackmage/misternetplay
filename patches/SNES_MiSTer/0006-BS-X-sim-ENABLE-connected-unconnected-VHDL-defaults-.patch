@@ -1,0 +1,339 @@
+From 834e1e2b8bf3ab8e85e52533aa95728336eb4fb5 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 03:10:17 +0100
+Subject: [PATCH 06/14] BS-X sim: ENABLE connected (unconnected VHDL defaults
+ read 0 in Verilator), T2x queue test, save/restore
+---
+ rtl/main.v       |   1 +
+ sim/Makefile     |  11 ++-
+ sim/bsx_t2.py    | 178 +++++++++++++++++++++++++++++++++++++++++++++++
+ sim/snes_sim.cpp |  56 +++++++++++++--
+ 4 files changed, 239 insertions(+), 7 deletions(-)
+ create mode 100644 sim/bsx_t2.py
+
+diff --git a/rtl/main.v b/rtl/main.v
+index 6e243d2..c533d2a 100644
+--- a/rtl/main.v
++++ b/rtl/main.v
+@@ -809,6 +809,7 @@ BSXMap BSXMap
+ (
+ 	.mclk(MCLK),
+ 	.rst_n(RESET_N),
++	.enable(1'b1),        // the VHDL default; a simulator does not apply it to an unconnected port
+ 
+ 	.ca(CA),
+ 	.di(DO),
+diff --git a/sim/Makefile b/sim/Makefile
+index a551f7b..b41972e 100644
+--- a/sim/Makefile
++++ b/sim/Makefile
+@@ -46,10 +46,17 @@ obj_trace/snes_sim: $(BUILD)/vlog/vhdl_all.v sim_top.sv snes_sim.cpp $(VLOG_SV)
+ 
+ trace: obj_trace/snes_sim
+ 
++# Same with --save-at/--restore (Verilator --savable)
++obj_save/snes_sim: $(BUILD)/vlog/vhdl_all.v sim_top.sv snes_sim.cpp $(VLOG_SV) $(BSX_FEED)
++	verilator --cc --exe --build -j 0 --savable $(VFLAGS) -CFLAGS -DSAVABLE -Mdir obj_save -o snes_sim \
++		sim_top.sv $(VLOG_SV) $(BUILD)/vlog/vhdl_all.v snes_sim.cpp $(abspath $(BSX_FEED))
++
++save: obj_save/snes_sim
++
+ run: obj/snes_sim
+ 	obj/snes_sim $(ROM) --frames $(FRAMES)
+ 
+ clean:
+-	rm -rf $(BUILD) obj obj_trace
++	rm -rf $(BUILD) obj obj_trace obj_save
+ 
+-.PHONY: all trace run clean
++.PHONY: all trace save run clean
+diff --git a/sim/bsx_t2.py b/sim/bsx_t2.py
+new file mode 100644
+index 0000000..5784229
+--- /dev/null
++++ b/sim/bsx_t2.py
+@@ -0,0 +1,178 @@
++#!/usr/bin/env python3
++"""T2x: the BS-X receiver's queues in the whole core (SPEC 16.4).
++
++A small test program takes the BIOS's place (a 1 MB image with the
++"Satellaview BS-X" header, so the core maps it as BS-X). It tunes stream 1 to
++a channel, turns both latches on and reads frames the way the BIOS does: when
++$218A is not 0, the status byte ($218B) and 22 data bytes ($218C), logged
++into WRAM from $0100. snes_sim runs it with Main's feed (--satdata, the
++feed code of support/snes/bsx_feed.cpp) and dumps WRAM; this script rebuilds
++the packets from the log and compares them with the files.
++
++  python3 -I sim/bsx_t2.py [--keep DIR]      (needs obj/snes_sim: make -C sim)
++
++Cases:
++  map     channel 0x124, one file of 110 bytes (5 frames): it repeats
++  seq     channel 0x122, three files (330 bytes, 5000 bytes = 228 frames, more
++          than the queue holds, and 23 bytes, a partial last frame): in order,
++          then from the first again
++  switch  the program reads 0x121 for a while, then tunes 0x123: after the
++          switch only 0x123's packets, starting at a packet start
++"""
++import os, shutil, subprocess, sys, tempfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++SIM = os.path.join(HERE, 'obj', 'snes_sim')
++LOG, LOG_END = 0x0100, 0x1E00
++
++
++def program(ch1, ch2=None, switch_after=0):
++    """65816 code at $00:8000 (8-bit A, 16-bit X/Y)."""
++    c = bytearray()
++    def emit(*b): c.extend(b)
++    def tune(ch):
++        emit(0xA9, ch & 0xFF, 0x8D, 0x88, 0x21)          # LDA #lo; STA $2188
++        emit(0xA9, ch >> 8, 0x8D, 0x89, 0x21)            # LDA #hi; STA $2189
++    emit(0x78, 0x18, 0xFB)                               # SEI; CLC; XCE
++    emit(0xC2, 0x10, 0xE2, 0x20)                         # REP #$10; SEP #$20
++    emit(0xA2, 0xFF, 0x1F, 0x9A)                         # LDX #$1FFF; TXS
++    tune(ch1)
++    emit(0xA9, 0x01, 0x8D, 0x8B, 0x21, 0x8D, 0x8C, 0x21) # LDA #1; STA $218B; STA $218C
++    emit(0xA0, LOG & 0xFF, LOG >> 8)                     # LDY #LOG
++    loop = 0x8000 + len(c)
++    emit(0xAD, 0x8A, 0x21)                               # LDA $218A
++    emit(0xF0, 0x100 - 5)                                # BEQ loop
++    emit(0xAD, 0x8B, 0x21, 0x99, 0x00, 0x00, 0xC8)       # LDA $218B; STA $0000,Y; INY
++    emit(0xA2, 22, 0x00)                                 # LDX #22
++    inner = 0x8000 + len(c)
++    emit(0xAD, 0x8C, 0x21, 0x99, 0x00, 0x00, 0xC8, 0xCA) # LDA $218C; STA $0000,Y; INY; DEX
++    emit(0xD0, (inner - (0x8000 + len(c) + 2)) & 0xFF)   # BNE inner
++    if ch2 is not None:
++        # after switch_after bytes of log: a marker frame ($EE status), then the new channel
++        at = LOG + switch_after
++        emit(0xC0, at & 0xFF, at >> 8)                   # CPY #at
++        emit(0xD0, 0)                                    # BNE skip (patched)
++        bne = len(c)
++        emit(0xA9, 0xEE, 0x99, 0x00, 0x00, 0xC8)         # LDA #$EE; STA $0000,Y; INY
++        tune(ch2)
++        c[bne - 1] = len(c) - bne
++    emit(0xC0, LOG_END & 0xFF, LOG_END >> 8)             # CPY #LOG_END
++    emit(0x90, (loop - (0x8000 + len(c) + 2)) & 0xFF)    # BCC loop
++    emit(0x80, 0xFE)                                     # BRA *
++    rom = bytearray([0xFF]) * 0x100000
++    rom[0:len(c)] = c
++    rom[0x7FC0:0x7FC0 + 21] = b'Satellaview BS-X     '
++    rom[0x7FD5] = 0x30
++    rom[0x7FD7] = 0x0A
++    rom[0x7FD8] = 0x05
++    for v in (0x7FFC, 0x7FEA, 0x7FEE):                   # reset, NMI, IRQ -> $8000
++        rom[v], rom[v + 1] = 0x00, 0x80
++    return rom
++
++
++def data(size, seed):
++    return bytes((seed * 31 + i * 7 + (i >> 8)) & 0xFF for i in range(size))
++
++
++def padded(b):
++    return b + b'\xff' * (-len(b) % 22)
++
++
++def packets(log, start=0, stop=None):
++    """(packets, bad flags, frames) from the log; stops at the end of the log or a marker."""
++    pk, cur, bad, frames, i = [], None, 0, 0, start
++    end = len(log) if stop is None else stop
++    while i + 23 <= end:
++        s = log[i]
++        if s == 0xEE:
++            break
++        frames += 1
++        d = log[i + 1:i + 23]
++        if s & 0x10:
++            if cur is not None:
++                bad += 1
++            cur = bytearray()
++        elif cur is None:
++            bad += 1
++            i += 23
++            continue
++        cur += d
++        if s & 0x80:
++            pk.append(bytes(cur))
++            cur = None
++        i += 23
++    return pk, bad, frames, i
++
++
++def run(name, files, rom, frames, tmp):
++    sat = os.path.join(tmp, name + '_sat')
++    os.makedirs(sat)
++    for (ch, n), b in files.items():
++        open(os.path.join(sat, 'BSX%04X-%d.bin' % (ch, n)), 'wb').write(b)
++    rp = os.path.join(tmp, name + '.rom')
++    open(rp, 'wb').write(rom)
++    wram = os.path.join(tmp, name + '_wram.bin')
++    r = subprocess.run([SIM, rp, '--satdata', sat, '--frames', str(frames), '--dump', str(frames - 1), wram],
++                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
++    if r.returncode != 0 or not os.path.exists(wram):
++        return None, r.stderr[-500:]
++    w = open(wram, 'rb').read()
++    return w[LOG:LOG_END], ''
++
++
++def main():
++    keep = sys.argv[sys.argv.index('--keep') + 1] if '--keep' in sys.argv else None
++    tmp = keep or tempfile.mkdtemp(prefix='bsx_t2_')
++    os.makedirs(tmp, exist_ok=True)
++    fails = []
++
++    def check(name, ok, info=''):
++        print(('PASS ' if ok else 'FAIL ') + name + ('' if ok else '  ' + info))
++        if not ok:
++            fails.append(name)
++
++    # map: one file repeating
++    f = {(0x124, 0): data(110, 1)}
++    log, err = run('map', f, program(0x124), 150, tmp)
++    if log is None:
++        check('map: the sim ran', False, err)
++    else:
++        pk, bad, fr, _ = packets(log)
++        check('map: packets', len(pk) >= 20, '%d packets, %d frames' % (len(pk), fr))
++        check('map: every packet is the file', all(p == padded(f[(0x124, 0)]) for p in pk))
++        check('map: start/end flags', bad == 0, '%d bad' % bad)
++
++    # seq: three files in order, wrap
++    f = {(0x122, 0): data(330, 2), (0x122, 1): data(5000, 3), (0x122, 2): data(23, 4)}
++    log, err = run('seq', f, program(0x122), 260, tmp)
++    if log is None:
++        check('seq: the sim ran', False, err)
++    else:
++        pk, bad, fr, _ = packets(log)
++        want = [padded(f[(0x122, i % 3)]) for i in range(len(pk))]
++        check('seq: packets', len(pk) >= 4, '%d packets, %d frames' % (len(pk), fr))
++        check('seq: files in order, then from the first', pk == want,
++              'sizes %s' % [len(p) for p in pk])
++        check('seq: start/end flags', bad == 0, '%d bad' % bad)
++
++    # switch: 0x121 for 23*40 bytes of log, then 0x123
++    f = {(0x121, 0): data(20000, 5), (0x123, 0): data(44, 6)}
++    log, err = run('switch', f, program(0x121, 0x123, 23 * 40), 200, tmp)
++    if log is None:
++        check('switch: the sim ran', False, err)
++    else:
++        pk1, bad1, fr1, at = packets(log)
++        check('switch: the marker was reached', at + 23 <= len(log) and log[at] == 0xEE, 'at %d' % at)
++        pk2, bad2, fr2, _ = packets(log, at + 1)
++        check('switch: packets of the new channel', len(pk2) >= 5, '%d packets' % len(pk2))
++        check('switch: only the new channel after the switch', all(p == padded(f[(0x123, 0)]) for p in pk2))
++        check('switch: the new channel starts at a packet start', bad2 == 0, '%d bad' % bad2)
++
++    if not keep:
++        shutil.rmtree(tmp, True)
++    print('ALL PASS' if not fails else '%d FAILED: %s' % (len(fails), ', '.join(fails)))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index 383b785..84bbd32 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -27,6 +27,9 @@
+ #include <map>
+ #include <algorithm>
+ #include <deque>
++#ifdef SAVABLE
++#include "verilated_save.h"
++#endif
+ #include "../../Main_MiSTer/support/snes/bsx_feed.h"
+ #include "Vsim_top.h"
+ #include "verilated.h"
+@@ -147,6 +150,28 @@ struct Machine {
+ 		top->eval();
+ 	}
+ 
++#ifdef SAVABLE
++	// --save-at / --restore (obj_save build): the model, the memories and the
++	// memory models' state, so a long boot (BS-X: ~800 frames) runs once
++	template <class S> void mems(S &f) {
++		for (auto *v : { &sdram, &wram, &vram1, &vram2, &aram, &bsram }) {
++			uint32_t n = (uint32_t)v->size();
++			f << n;
++			for (uint32_t i = 0; i < n; i++) f << (*v)[i];
++		}
++		f << vram1_a << vram2_a << aram_a << bsram_a << vram_oe_d << read_pulse << cycle;
++	}
++	void save(const char *path) { VerilatedSave f; f.open(path); f << *top; mems(f); f.close(); }
++	void restore(const char *path) {
++		VerilatedRestore f; f.open(path); f >> *top;
++		for (auto *v : { &sdram, &wram, &vram1, &vram2, &aram, &bsram }) {
++			uint32_t n; f >> n; v->resize(n);
++			for (uint32_t i = 0; i < n; i++) f >> (*v)[i];
++		}
++		f >> vram1_a >> vram2_a >> aram_a >> bsram_a >> vram_oe_d >> read_pulse >> cycle;
++		f.close();
++	}
++#endif
+ 	void step()
+ 	{
+ 		Vsim_top *t = top.get();
+@@ -498,7 +523,8 @@ int main(int argc, char **argv)
+ 	}
+ 	const char *rom_path = argv[1];
+ 	const char *dirty_path = nullptr;
+-	const char *satdata = nullptr, *bspak = nullptr;
++	const char *satdata = nullptr, *bspak = nullptr, *save_path = nullptr, *restore_path = nullptr;
++	int save_frame = -1;
+ 	int dirty_frames = 0;
+ 	int frames = 60;
+ 	std::string ppm_dir;
+@@ -527,6 +553,8 @@ int main(int argc, char **argv)
+ 		else if (!strcmp(argv[i], "--dirty") && i + 2 < argc) { dirty_path = argv[++i]; dirty_frames = atoi(argv[++i]); }
+ 		else if (!strcmp(argv[i], "--satdata") && i + 1 < argc) satdata = argv[++i];
+ 		else if (!strcmp(argv[i], "--bspak") && i + 1 < argc) bspak = argv[++i];
++		else if (!strcmp(argv[i], "--save-at") && i + 2 < argc) { save_frame = atoi(argv[++i]); save_path = argv[++i]; }
++		else if (!strcmp(argv[i], "--restore") && i + 1 < argc) restore_path = argv[++i];
+ 	}
+ 
+ 	// ROM into "SDRAM" at 0, as the cart download does (copier header skipped)
+@@ -624,11 +652,22 @@ int main(int argc, char **argv)
+ 	if (compare) ref.reset(new Machine(rom, cart));
+ 
+ 	// reset for a while, then release (RESET_N follows at HVCNT_ATZERO)
+-	for (int i = 0; i < 2000; i++) { m.step(); if (ref) ref->step(); }
+-	m.top->reset = 0;
+-	if (ref) ref->top->reset = 0;
+-
+ 	int frame = -1;               // the first VBlank start ends frame 0
++	if (restore_path) {
++#ifdef SAVABLE
++		m.restore(restore_path);
++		FILE *fs = fopen((std::string(restore_path) + ".frame").c_str(), "r");
++		if (!fs || fscanf(fs, "%d", &frame) != 1) { fprintf(stderr, "%s.frame missing\n", restore_path); return 2; }
++		fclose(fs);
++		fprintf(stderr, "restored %s at frame %d, cycle %llu\n", restore_path, frame, (unsigned long long)m.cycle);
++#else
++		fprintf(stderr, "--restore needs the obj_save build (make save)\n"); return 2;
++#endif
++	} else {
++		for (int i = 0; i < 2000; i++) { m.step(); if (ref) ref->step(); }
++		m.top->reset = 0;
++		if (ref) ref->top->reset = 0;
++	}
+ 	uint64_t vh = FNV0, ah = FNV0;
+ 	uint16_t last_l = 0, last_r = 0;
+ 	bool last_vbl = true, last_dot = false, last_hbl = true;
+@@ -742,6 +781,13 @@ int main(int argc, char **argv)
+ 				if (getenv("SNES_SIM_VERBOSE")) fprintf(stderr, "freeze at frame %d for %ld, common cycle %llu\n", frame, freeze_left, (unsigned long long)common);
+ 			}
+ 			vh = FNV0; ah = FNV0; img.clear(); lines = 0; width = 0;
++#ifdef SAVABLE
++			if (frame == save_frame && save_path) {
++				m.save(save_path);
++				if (FILE *fs = fopen((std::string(save_path) + ".frame").c_str(), "w")) { fprintf(fs, "%d\n", frame); fclose(fs); }
++				fprintf(stderr, "saved %s at frame %d\n", save_path, frame);
++			}
++#endif
+ 			while (pad_i < pad.size() && pad[pad_i].first <= frame) {
+ 				t->joy0 = pad[pad_i].second.first; t->joy1 = pad[pad_i].second.second;
+ 				t->eval();
+-- 
+2.43.0
+

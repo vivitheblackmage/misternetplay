@@ -1,0 +1,38 @@
+From 2b481d4e76471352c75a5f090b463b31303cf0b7 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 24 Nov 2026 00:40:55 +0100
+Subject: [PATCH 081/106] Netplay: a closed server's ERR login drops the REG's
+ ticket (the member thread logs in again at once) instead of showing it
+---
+ support/netplay/netplay.cpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 4307961..666a37e 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -600,8 +600,19 @@ private:
+ 		else if (k >= 2 && f[0] == "ERR")
+ 		{
+ 			registered_ = false;
+-			snprintf(text, sizeof(text), "Netplay: server: %.70s", f[1].c_str());
+-			notice(text);
++			// a closed server that does not know this card's ticket (a day
++			// gone): the REG goes without it, and the member thread logs in
++			// again within seconds; nothing to tell
++			if (!f[1].compare(0, 5, "login"))
++			{
++				member_forget(reg_ticket_);
++				build_reg();
++			}
++			else
++			{
++				snprintf(text, sizeof(text), "Netplay: server: %.70s", f[1].c_str());
++				notice(text);
++			}
+ 		}
+ 		else if (k >= 5 && f[0] == "PEER" && f[4].size() == 16)
+ 		{
+-- 
+2.43.0
+

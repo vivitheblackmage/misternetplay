@@ -1,0 +1,32 @@
+From 83efa2b4bf8ddcc09b7844cb088039ccba342fbf Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 13:05:38 +0100
+Subject: [PATCH 066/106] BS-X: stream 2 on channels $3F00-$3FFE without the
+ pace (a running program's fast range)
+---
+ support/snes/bsx.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 515c395..90b6956 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -241,9 +241,14 @@ void snes_bsx_poll()
+ 		budget[s] += add;
+ 		if (budget[s] > 16) budget[s] = 16;
+ 		int allow = (int)budget[s];
++		// a running program's fast channels: stream 2 on $3F00-$3FFE gets
++		// frames as fast as it reads (the pace only matters before a program
++		// starts; the BIOS uses stream 1)
++		bool fast = s == 1 && st.ch[1] >= 0x3F00 && st.ch[1] <= 0x3FFE;
++		if (fast) allow = BsxFeed::SLOTS;
+ 		if (allow <= 0) continue;
+ 		std::vector<uint8_t> b = feed->poll(st, s, now, allow);
+-		if (b.size() >= 2) budget[s] -= (double)((b.size() - 2) / 23);
++		if (b.size() >= 2 && !fast) budget[s] -= (double)((b.size() - 2) / 23);
+ 		if (b.size() < 2) continue;
+ 		// byte 0 stream, byte 1 generation: the first 16-bit word {generation, stream} (SNES.sv)
+ 		if (st.ch[s] >= 0x0125) {
+-- 
+2.43.0
+

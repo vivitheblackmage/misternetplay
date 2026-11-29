@@ -1,7 +1,7 @@
 From 7ff76514809743419af13f9c3a3ef7d78a89183c Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sun, 8 Nov 2026 19:37:36 +0100
-Subject: [PATCH 25/42] netplay: an arcade OSD Netplay change counts when the
+Subject: [PATCH 025/106] netplay: an arcade OSD Netplay change counts when the
  OSD closes or after 1.5 s, not on every step through the choices
 ---
  support/netplay/netplay.cpp          | 18 +++++++++++++++---

@@ -1,7 +1,7 @@
 From 3cb4bd0176c671771e3ed22f2c970890e7d769cb Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sat, 14 Nov 2026 00:27:24 +0100
-Subject: [PATCH 42/42] netplay: wireless adapter keeps the server room when
+Subject: [PATCH 042/106] netplay: wireless adapter keeps the server room when
  the game is loaded again (a host's new room stranded the join); T3w: second
  round after the host or the join loads its game again
 ---

@@ -1,7 +1,7 @@
 From a4510c06a3f1e8931e00119eb12e88c5a3f11aee Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Mon, 16 Nov 2026 23:21:06 +0100
-Subject: [PATCH 49/52] netplay: ao486 NE2000: the card's MAC follows the
+Subject: [PATCH 049/106] netplay: ao486 NE2000: the card's MAC follows the
  source of the guest's frames (a DOS driver reads the PROM before the core has
  fetched Main's address and uses the built-in one; seen on hardware: DHCP
  replies filtered away); T3e

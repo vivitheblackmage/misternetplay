@@ -1,0 +1,206 @@
+From 21d6078dcfe13a4ace6bf57f375d91775cd5f46d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 19:50:33 +0100
+Subject: [PATCH 061/106] Score: the wait starts again only when the score
+ changes (Kung Fu and SMW rewrite the same score often; a write alone never
+ let it settle); an unmet active condition keeps the score waiting; test_score
+ NP_SCORE_REPLAY replays a core watch log (Kung Fu: 300, 600, 900 sent)
+---
+ support/netplay/score_logic.cpp     | 29 +++++-----
+ support/netplay/score_logic.h       | 10 ++--
+ support/netplay/test/test_score.cpp | 89 +++++++++++++++++++++--------
+ 3 files changed, 84 insertions(+), 44 deletions(-)
+
+diff --git a/support/netplay/score_logic.cpp b/support/netplay/score_logic.cpp
+index 7fe68c6..0f65736 100644
+--- a/support/netplay/score_logic.cpp
++++ b/support/netplay/score_logic.cpp
+@@ -115,28 +115,25 @@ int64_t ScoreTracker::poll(uint64_t now_ms, const std::vector<uint8_t> &values,
+ 	if (values.size() < n || counts.size() < n) return -1;
+ 	if (last_counts.size() != n)
+ 	{
+-		// the first look: a slot already written since SCORE_SET counts as a write
++		// the first look: a slot already written since SCORE_SET counts as written
+ 		last_counts.assign(counts.begin(), counts.begin() + n);
+ 		written.assign(n, false);
+-		for (size_t i = 0; i < n; i++)
+-			if (counts[i]) { written[i] = true; changed_at = now_ms; pending = true; }
++		for (size_t i = 0; i < n; i++) written[i] = counts[i] != 0;
+ 	}
+ 	for (size_t i = 0; i < n; i++)
+ 	{
+-		if (counts[i] != last_counts[i])
+-		{
+-			last_counts[i] = counts[i];
+-			written[i] = true;
+-			changed_at = now_ms;
+-			pending = true;
+-		}
++		if (counts[i] != last_counts[i]) { last_counts[i] = counts[i]; written[i] = true; }
+ 	}
++	// games rewrite their score often with the same value: the wait starts
++	// again only when the score itself changes
++	bool all = true;
++	for (size_t i = 0; i < def.addr.size(); i++) all = all && written[i];
++	int64_t cur = all ? score_value(def, values) : -1;
++	if (cur != last_score) { last_score = cur; changed_at = now_ms; pending = true; }
+ 	if (!pending || now_ms - changed_at < SETTLE_MS) return -1;
++	if (def.has_active && values[def.addr.size()] != def.active_val) return -1;   // kept until it holds
+ 	pending = false;
+-	for (size_t i = 0; i < def.addr.size(); i++) if (!written[i]) return -1;
+-	if (def.has_active && values[def.addr.size()] != def.active_val) return -1;
+-	int64_t s = score_value(def, values);
+-	if (s <= 0 || s > def.max || s <= sent) return -1;
+-	sent = s;
+-	return s;
++	if (cur <= 0 || cur > def.max || cur <= sent) return -1;
++	sent = cur;
++	return cur;
+ }
+diff --git a/support/netplay/score_logic.h b/support/netplay/score_logic.h
+index c5427a3..622b6f4 100644
+--- a/support/netplay/score_logic.h
++++ b/support/netplay/score_logic.h
+@@ -36,10 +36,11 @@ bool score_parse(const std::string &text, ScoreDef *d, std::string *why);
+ // valid digit for the format
+ int64_t score_value(const ScoreDef &d, const std::vector<uint8_t> &bytes);
+ 
+-// When to send: a change in any slot's count starts a 2 s wait; when nothing
+-// changed for that long, every slot has been written at least once, the
+-// active condition holds and the score is above the best sent this game, it
+-// is due.
++// When to send: a change of the score starts a 2 s wait (games rewrite the
++// same value often, so a write alone does not); when the score stayed the
++// same for that long, every score address has been written at least once,
++// the active condition holds (else it waits for it) and the score is above
++// the best sent this game, it is due.
+ class ScoreTracker {
+ public:
+ 	explicit ScoreTracker(const ScoreDef &d) : def(d) {}
+@@ -53,6 +54,7 @@ private:
+ 	std::vector<bool> written;
+ 	uint64_t changed_at = 0;
+ 	bool pending = false;
++	int64_t last_score = -1;
+ 	int64_t sent = 0;
+ };
+ 
+diff --git a/support/netplay/test/test_score.cpp b/support/netplay/test/test_score.cpp
+index b1cc32a..f07e22e 100644
+--- a/support/netplay/test/test_score.cpp
++++ b/support/netplay/test/test_score.cpp
+@@ -74,34 +74,41 @@ static void test_tracker()
+ 	score_parse(DEF, &d, &why);
+ 	ScoreTracker t(d);
+ 	uint64_t ms = 1000;
+-	auto step = [&](std::vector<uint8_t> v, std::vector<uint8_t> c) { int64_t r = t.poll(ms, v, c); ms += 100; return r; };
+-	check(step({0x30, 0x30, 0x30}, {0, 0, 0}) == -1, "tracker: nothing written");
+-	check(step({0x30, 0x30, 0x35}, {0, 0, 1}) == -1, "tracker: a write starts the wait");
+-	ms += 2500;
+-	check(step({0x30, 0x30, 0x35}, {0, 0, 1}) == -1, "tracker: not every digit written yet");
+-	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == -1, "tracker: writes, wait again");
+-	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == -1, "tracker: 100 ms later still waiting");
+-	ms += 2000;
+-	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == 150, "tracker: settled, 150 due");
+-	check(step({0x30, 0x31, 0x35}, {1, 1, 1}) == -1, "tracker: not twice");
+-	step({0x30, 0x31, 0x30}, {1, 1, 2});
+-	ms += 2100;
+-	check(step({0x30, 0x31, 0x30}, {1, 1, 2}) == -1, "tracker: lower than sent, not sent");
+-	step({0x31, 0x30, 0x30}, {2, 2, 3});
+-	ms += 2100;
+-	check(step({0x31, 0x30, 0x30}, {2, 2, 3}) == 1000 && t.best() == 1000, "tracker: higher, sent");
+-	step({0x39, 0x39, 0x39}, {3, 3, 4});
+-	ms += 2100;
+-	check(step({0x39, 0x39, 0x39}, {3, 3, 4}) == -1, "tracker: above max (9000)");
++	uint8_t c = 0;   // the game rewrites the score every poll (as Kung Fu and SMW do)
++	auto step = [&](std::vector<uint8_t> v, bool rewrite = true) {
++		if (rewrite) c++;
++		int64_t r = t.poll(ms, v, {c, c, c});
++		ms += 100;
++		return r;
++	};
++	check(t.poll(ms, {0x30, 0x30, 0x30}, {0, 0, 0}) == -1, "tracker: nothing written");
++	for (int i = 0; i < 15; i++) check(step({0x30, 0x31, 0x35}) == -1, "tracker: 150 waits 2 s while rewritten");
++	int64_t r = -1;
++	for (int i = 0; i < 10 && r < 0; i++) r = step({0x30, 0x31, 0x35});
++	check(r == 150, "tracker: rewritten with the same value, due after 2 s");
++	for (int i = 0; i < 30; i++) check(step({0x30, 0x31, 0x35}) == -1, "tracker: not twice");
++	for (int i = 0; i < 30; i++) check(step({0x30, 0x31, 0x30}) == -1, "tracker: lower than sent, not sent");
++	r = -1;
++	for (int i = 0; i < 30 && r < 0; i++) r = step({0x31, 0x30, 0x30});
++	check(r == 1000 && t.best() == 1000, "tracker: higher, sent");
++	r = -1;
++	for (int i = 0; i < 30 && r < 0; i++) r = step({0x39, 0x39, 0x39});
++	check(r == -1, "tracker: above max (9000)");
++	for (int i = 0; i < 30; i++) check(step({0x31, 0x3A, 0x30}) == -1, "tracker: not a digit (an add in progress)");
++
++	ScoreTracker partial(d);
++	check(partial.poll(1000, {0x30, 0x30, 0x35}, {0, 0, 3}) == -1 && partial.poll(5000, {0x30, 0x30, 0x35}, {0, 0, 9}) == -1,
++	      "tracker: not every digit written yet");
++	ScoreTracker first(d);
++	first.poll(1000, {0x30, 0x32, 0x30}, {1, 1, 1});
++	check(first.poll(3100, {0x30, 0x32, 0x30}, {1, 1, 1}) == 200, "tracker: already written at the first look");
+ 
+ 	ScoreDef a;
+ 	score_parse(std::string(DEF) + "active=0x0040==0x01\n", &a, &why);
+ 	ScoreTracker ta(a);
+-	ms = 1000;
+-	ta.poll(ms, {0x30, 0x32, 0x30, 0x00}, {1, 1, 1, 1});
+-	check(ta.poll(ms + 2500, {0x30, 0x32, 0x30, 0x00}, {1, 1, 1, 1}) == -1, "tracker: active condition false (attract mode)");
+-	ta.poll(ms + 2600, {0x30, 0x32, 0x30, 0x01}, {1, 1, 1, 2});
+-	check(ta.poll(ms + 5000, {0x30, 0x32, 0x30, 0x01}, {1, 1, 1, 2}) == 200, "tracker: active condition true");
++	ta.poll(1000, {0x30, 0x32, 0x30, 0x00}, {1, 1, 1, 1});
++	check(ta.poll(3500, {0x30, 0x32, 0x30, 0x00}, {2, 2, 2, 1}) == -1, "tracker: active condition false (attract mode)");
++	check(ta.poll(4000, {0x30, 0x32, 0x30, 0x01}, {3, 3, 3, 2}) == 200, "tracker: the same score, once the condition holds");
+ }
+ 
+ static int run_server(const char *bin, const std::string &ini)
+@@ -157,11 +164,45 @@ static void test_server(const char *bin)
+ 	if (system(rm.c_str())) {}
+ }
+ 
++// NP_SCORE_REPLAY=log NP_SCORE_DEF=file: a nes_sim/snes_sim --watch log
++// ("frame F watch AAAA = VV (count N)") through ScoreTracker at 60 frames a
++// second; prints what would be sent
++static void replay(const char *log, const char *deffile)
++{
++	std::ifstream df(deffile);
++	std::stringstream ds;
++	ds << df.rdbuf();
++	ScoreDef d;
++	std::string why;
++	if (!score_parse(ds.str(), &d, &why)) { printf("replay: %s\n", why.c_str()); failed++; return; }
++	std::vector<uint32_t> slots = d.slots();
++	std::vector<uint8_t> values(8, 0), counts(8, 0);
++	ScoreTracker t(d);
++	std::ifstream f(log);
++	std::string line;
++	int last_frame = -1, sent = 0;
++	auto run_to = [&](int frame) {
++		int64_t s = t.poll((uint64_t)frame * 1000 / 60, values, counts);
++		if (s > 0) { printf("replay: frame %d sends %lld\n", frame, (long long)s); sent++; }
++	};
++	while (std::getline(f, line))
++	{
++		int fr; unsigned a, v, n;
++		if (sscanf(line.c_str(), "frame %d watch %x = %x (count %u)", &fr, &a, &v, &n) != 4 &&
++		    sscanf(line.c_str(), "  watch %x = %x (count %u)", &a, &v, &n) != 3) continue;
++		if (fr != last_frame) { for (int k = last_frame + 1; last_frame >= 0 && k <= fr; k++) run_to(k); last_frame = fr; }
++		for (size_t i = 0; i < slots.size(); i++) if (slots[i] == a) { values[i] = v; counts[i] = n; }
++	}
++	for (int k = last_frame + 1; k < last_frame + 200; k++) run_to(k);
++	printf("replay: %d scores sent, best %lld\n", sent, (long long)t.best());
++}
++
+ int main()
+ {
+ 	test_parse();
+ 	test_value();
+ 	test_tracker();
++	if (getenv("NP_SCORE_REPLAY") && getenv("NP_SCORE_DEF")) replay(getenv("NP_SCORE_REPLAY"), getenv("NP_SCORE_DEF"));
+ 	const char *srv = getenv("NP_BSX_SERVER");
+ 	struct stat sb;
+ 	if (srv && !stat(srv, &sb)) test_server(srv);
+-- 
+2.43.0
+

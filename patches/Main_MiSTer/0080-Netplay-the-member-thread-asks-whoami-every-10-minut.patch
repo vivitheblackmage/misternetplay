@@ -1,0 +1,128 @@
+From 472624af0cc78edda524225c5bb791d5363b3568 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Mon, 23 Nov 2026 23:51:20 +0100
+Subject: [PATCH 080/106] Netplay: the member thread asks /whoami every 10
+ minutes; a ticket the server forgot is dropped and the next login gives a new
+ one (a server without /whoami is not asked again). T3: test_member restarts
+ the server without its tickets
+---
+ support/netplay/member.cpp           | 24 +++++++++++++++++++++
+ support/netplay/member.h             |  6 ++++++
+ support/netplay/test/test_member.cpp | 31 ++++++++++++++++++++++++++++
+ 3 files changed, 61 insertions(+)
+
+diff --git a/support/netplay/member.cpp b/support/netplay/member.cpp
+index 21dcaaf..49d1535 100644
+--- a/support/netplay/member.cpp
++++ b/support/netplay/member.cpp
+@@ -36,6 +36,8 @@ struct Cache
+ 	time_t      renew = 0;          // a new login from here on
+ 	time_t      retry = 0;          // no login before this (no members there, a refused or failed login)
+ 	bool        stale = false;      // the server said "login"
++	time_t      checked = 0;        // the last /whoami (or the login)
++	bool        no_whoami = false;  // the server has none (an older one): not asked again
+ };
+ Cache       cache;
+ std::string message;            // for the OSD, once
+@@ -311,10 +313,31 @@ std::string member_ticket(const MemberServer &s, const std::function<bool()> &st
+ 	cache.renew = now + (secs > 1200 ? secs - 600 : secs / 2);   // renewed well before its end
+ 	cache.retry = 0;
+ 	cache.stale = false;
++	cache.checked = now;
+ 	if (out) *out = cache.login;
+ 	return cache.login.ticket;
+ }
+ 
++void member_check(const MemberServer &s, const std::function<bool()> &stop, int min_age)
++{
++	std::string t;
++	{
++		std::lock_guard<std::mutex> g(mu);
++		if (!enabled || !same(cache, s) || !good(cache) || cache.no_whoami || now_s() - cache.checked < min_age) return;
++		t = cache.login.ticket;
++		cache.checked = now_s();
++	}
++	std::string q = "?key=" + enc(s.key.empty() ? "-" : s.key) + "&t=" + t, body;
++	int code = http_request(s.host, s.port, "GET", "/whoami" + q, "", nullptr, &body, 1024, stop);
++	if (stop()) return;
++	if (code == 404)
++	{
++		std::lock_guard<std::mutex> g(mu);
++		if (same(cache, s)) cache.no_whoami = true;
++	}
++	else if (code == 403) member_forget(t);   // the server forgot it: log in again
++}
++
+ void member_start(const MemberServer &s, const std::function<void(const std::string &)> &say)
+ {
+ 	member_stop();
+@@ -330,6 +353,7 @@ void member_start(const MemberServer &s, const std::function<void(const std::str
+ 		while (!stop())
+ 		{
+ 			member_ticket(s, stop);
++			member_check(s, stop, 600);   // a ticket the server forgot is noticed within 10 minutes
+ 			std::string m = member_message();
+ 			if (!m.empty() && !stop() && tell) tell(m);
+ 			for (int i = 0; i < 30 && !stop(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));   // every 3 s: cheap while the ticket is fresh
+diff --git a/support/netplay/member.h b/support/netplay/member.h
+index a085cc3..e845c58 100644
+--- a/support/netplay/member.h
++++ b/support/netplay/member.h
+@@ -52,6 +52,12 @@ void member_stop();
+ // caller has to go, checked while waiting (a stopped login is not a failed one).
+ std::string member_ticket(const MemberServer &s, const std::function<bool()> &stop, MemberLogin *out = nullptr);
+ 
++// member_check: asks the server whether the ticket is still its own (at most
++// once per min_age seconds; the member thread: every 10 minutes): a ticket it
++// forgot (a block, its tickets gone) is dropped, and the next member_ticket()
++// logs in again. A server without /whoami is not asked again.
++void member_check(const MemberServer &s, const std::function<bool()> &stop, int min_age);
++
+ // member_cached: the ticket for this server if there is one, without the
+ // network (the session's REG, the high scores, BS-X).
+ std::string member_cached(const MemberServer &s, MemberLogin *out = nullptr);
+diff --git a/support/netplay/test/test_member.cpp b/support/netplay/test/test_member.cpp
+index 059f599..a431e41 100644
+--- a/support/netplay/test/test_member.cpp
++++ b/support/netplay/test/test_member.cpp
+@@ -83,6 +83,37 @@ int main()
+ 		ms.port = 47876;
+ 		ms.key = "k";
+ 		r = test(ms);
++		// a ticket the server forgot (its tickets gone, the server started
++		// anew): member_check notices, the next login gives a new one
++		member_set_on(true);
++		member_set_path(sdir + "/c.key");
++		ms.name = "Checker";
++		MemberLogin l1, l2;
++		std::string t1 = member_ticket(ms, never, &l1);
++		member_check(ms, never, 0);
++		bool kept = !t1.empty() && member_cached(ms) == t1;
++		std::string wb;
++		bool whoami = http_request("127.0.0.1", 47876, "GET", "/whoami?key=k&t=" + t1, "", nullptr, &wb, 1024, never) == 200;
++		kill(pid, SIGTERM);
++		waitpid(pid, nullptr, 0);
++		unlink((sdir + "/data/tickets.json").c_str());
++		unlink((sdir + "/data/tickets.json.bak").c_str());
++		pid = run_server(bin, sdir + "/netplay-server.ini");
++		int up = -1;
++		for (int i = 0; i < 100 && up < 0; i++)
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++			up = http_request("127.0.0.1", 47876, "GET", "/hello?key=k", "", nullptr, &body, 1024, never);
++		}
++		member_check(ms, never, 0);
++		bool dropped = member_cached(ms).empty();
++		std::string t2 = member_ticket(ms, never, &l2);
++		if (!whoami) printf("SKIP test_member: %s has no /whoami (an older server: the ticket stays)\n", bin);
++		else if ((!kept || !dropped || t2.size() != 32 || t2 == t1 || l2.number != l1.number))
++		{
++			printf("FAIL test_member: the forgotten ticket: kept %d dropped %d %s/%s %s/%s\n", kept, dropped, t1.c_str(), t2.c_str(), l1.number.c_str(), l2.number.c_str());
++			r = 1;
++		}
+ 	}
+ 	kill(pid, SIGTERM);
+ 	waitpid(pid, nullptr, 0);
+-- 
+2.43.0
+

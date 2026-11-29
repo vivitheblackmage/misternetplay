@@ -1,0 +1,931 @@
+From bad807ea4ac1f3d2c499a8ec39f999e8619c8549 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Mon, 23 Nov 2026 21:47:41 +0100
+Subject: [PATCH 078/106] Satellaview: the BS-X BIOS's save gets netplay.ini's
+ name (SPEC 16.7)
+
+Before the core mounts a BS-X game's .sav (a .bs game, or the BIOS loaded
+on its own), Main puts name= into the BIOS's record: full-width Shift-JIS
+as the BIOS's name entry makes it, at most 10 characters, the checksum and
+the copy at 3000h anew. The BIOS then has the name and never asks. A
+missing or blank save gets the record the BIOS makes for a new player,
+built from the BIOS file as the BIOS builds it, after checking the BIOS's
+code there (another BIOS: nothing, it asks as always). A damaged record or
+another size is left alone; nothing without name= or with bsx=off. Written
+whole, then renamed.
+
+T3: test_bsx_save (a made-up BIOS with the BIOS's code; with NP_BSX_BIOS
+and NP_BSX_REF also the real BIOS against the record it made itself) and
+udp_harness bsxsave (through Main's file hook). test_member now starts the
+server binary in NP_BSX_SERVER itself, like the other server tests, and
+skips a server without member cards.
+---
+ support/netplay/netplay.cpp            |  32 ++++
+ support/netplay/test/Makefile          |  13 +-
+ support/netplay/test/fake_bsx_bios.h   |  45 +++++
+ support/netplay/test/test_bsx_save.cpp | 209 ++++++++++++++++++++++
+ support/netplay/test/test_member.cpp   |  71 ++++++--
+ support/netplay/test/udp_harness.cpp   |  86 +++++++++
+ support/snes/bsx_save.cpp              | 235 +++++++++++++++++++++++++
+ support/snes/bsx_save.h                |  59 +++++++
+ 8 files changed, 735 insertions(+), 15 deletions(-)
+ create mode 100644 support/netplay/test/fake_bsx_bios.h
+ create mode 100644 support/netplay/test/test_bsx_save.cpp
+ create mode 100644 support/snes/bsx_save.cpp
+ create mode 100644 support/snes/bsx_save.h
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index f650644..2586c7d 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -44,6 +44,7 @@
+ #include "../../spi.h"
+ #include "md5.h"
+ #include "member.h"
++#include "../snes/bsx_save.h"
+ #include "../snes/snes.h"
+ #include "../arcade/mra_loader.h"
+ #include "../neogeo/neogeo_loader.h"
+@@ -2881,9 +2882,40 @@ void netplay_note_dip(void)
+ 	if (thread_running) begin_session(arc_xml.c_str(), 0, 0);
+ }
+ 
++// Satellaview (SPEC 16.7): a BS-X game's save gets netplay.ini's name before
++// the core mounts it (user_io_file_tx mounts the .sav after the load), so the
++// BIOS has the name and never asks for one; a missing or blank save gets
++// the BIOS's new-player record, made from the BIOS file as the BIOS makes it.
++// Nothing without name= or with bsx=off.
++static void bsx_name_to_save(const char *rom)
++{
++	std::string path = getFullPath(rom);
++	if (!bsx_rom_is_bsx(path)) return;
++	Config c;
++	load_config(&c);
++	if (!c.name[0] || !strcasecmp(c.bsx, "off")) return;
++	// the BIOS: the game itself, or bsx_bios.rom next to a .bs game or in the
++	// core's games folder (where user_io_file_tx takes it from)
++	std::string bios = path;
++	const char *ext = strrchr(path.c_str(), '.');
++	if (ext && !strcasecmp(ext, ".bs"))
++	{
++		size_t slash = path.rfind('/');
++		bios = (slash == std::string::npos ? std::string(".") : path.substr(0, slash)) + "/bsx_bios.rom";
++		struct stat st;
++		if (stat(bios.c_str(), &st)) bios = std::string(getFullPath(user_io_get_core_path(nullptr, 0))) + "/bsx_bios.rom";
++	}
++	char sav[1024];
++	FileGenerateSavePath(rom, sav);
++	std::string why, did = bsx_save_name(getFullPath(sav), c.name, bios, &why);
++	printf("BS-X: the BIOS's save %s: %s\n", sav, did.empty() ? why.c_str() : did.c_str());
++}
++
+ void netplay_note_file(const char *name, unsigned char index, char opensave)
+ {
+ 	if (own_reload) return;
++	// Satellaview: the BS-X BIOS's save gets netplay.ini's name (SPEC 16.7)
++	if ((index & 0x3F) == 1 && opensave && netplay_system() == SYS_SNES) bsx_name_to_save(name);
+ 	// Game Boy 2P boot ROMs: also the ones Main loads from <core>.f4-f6 before
+ 	// netplay_start() (parse_config), so tracked before core_armed is set.
+ 	if (netplay_system() == SYS_GB2P)
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 252dff9..5765ce3 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -10,13 +10,15 @@ MONO_O   := monocypher.o monocypher-ed25519.o
+ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
+ 
+ .PHONY: test clean
+-test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_radio test_score test_member udp_harness
++test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_bsx_save udp_harness
+ 	./test_netplay
+ 	./test_bsx_feed
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_net
+ 	./test_bsx_radio
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_score
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_member
++	./test_bsx_save
++	./udp_harness bsxsave
+ 	./test_ne2000
+ 	./test_eth_link
+ 	./test_rfu
+@@ -99,6 +101,9 @@ monocypher.o: $(MONO_DIR)/monocypher.c $(MONO_DIR)/monocypher.h
+ monocypher-ed25519.o: $(MONO_DIR)/monocypher-ed25519.c $(MONO_DIR)/monocypher-ed25519.h
+ 	$(CC) -O1 -g -fsanitize=address,undefined -I$(MONO_DIR) -c -o $@ $<
+ 
++test_bsx_save: test_bsx_save.cpp fake_bsx_bios.h ../../snes/bsx_save.cpp ../../snes/bsx_save.h
++	$(CXX) $(CXXFLAGS) -o $@ test_bsx_save.cpp ../../snes/bsx_save.cpp
++
+ test_member: test_member.cpp ../member.cpp ../member.h ../http_req.cpp ../http_req.h $(MONO_O)
+ 	$(CXX) $(CXXFLAGS) -I$(MONO_DIR) -o $@ test_member.cpp ../member.cpp ../http_req.cpp $(MONO_O) -lpthread
+ 
+@@ -121,9 +126,9 @@ md5.o: $(ROOT)/lib/md5/md5.c
+ 
+ RFU := ../rfu.cpp ../rfu_mailbox.cpp ../rfu_link.cpp ../eth_link.cpp
+ SCORE := ../score.cpp ../score_logic.cpp ../http_req.cpp
+-udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h ../member.cpp ../member.h udp_harness.cpp $(HDRS) md5.o $(MONO_O)
++udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h ../member.cpp ../member.h ../../snes/bsx_save.cpp ../../snes/bsx_save.h fake_bsx_bios.h udp_harness.cpp $(HDRS) md5.o $(MONO_O)
+ 	$(CXX) $(CXXFLAGS) -Wno-psabi -D_FILE_OFFSET_BITS=64 -I$(ROOT) -I$(ROOT)/lib/md5 -I$(MONO_DIR) \
+-	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../member.cpp udp_harness.cpp md5.o $(MONO_O) -lpthread
++	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../member.cpp ../../snes/bsx_save.cpp udp_harness.cpp md5.o $(MONO_O) -lpthread
+ 
+ clean:
+-	rm -f test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o $(MONO_O)
++	rm -f test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_bsx_save test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o $(MONO_O)
+diff --git a/support/netplay/test/fake_bsx_bios.h b/support/netplay/test/fake_bsx_bios.h
+new file mode 100644
+index 0000000..82c3fbd
+--- /dev/null
++++ b/support/netplay/test/fake_bsx_bios.h
+@@ -0,0 +1,45 @@
++// A made-up BS-X BIOS for the tests (test_bsx_save, udp_harness bsxsave): the
++// BIOS's new-record code where the real one has it (support/snes/bsx_save.cpp),
++// made-up values and tables, filler elsewhere. Never a real BIOS.
++#ifndef FAKE_BSX_BIOS_H
++#define FAKE_BSX_BIOS_H
++
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static inline size_t fake_bsx_lorom(unsigned bank, unsigned addr) { return ((size_t)(bank & 0x7F) << 15) | (addr & 0x7FFF); }
++
++static inline void fake_bsx_put(std::vector<uint8_t> &rom, unsigned bank, unsigned addr, const char *hex)
++{
++	size_t at = fake_bsx_lorom(bank, addr);
++	for (const char *p = hex; *p; )
++	{
++		while (*p == ' ') p++;
++		if (!*p) break;
++		rom[at++] = (uint8_t)strtoul(std::string(p, 2).c_str(), nullptr, 16);
++		p += 2;
++	}
++}
++
++static inline std::vector<uint8_t> fake_bsx_bios()
++{
++	std::vector<uint8_t> r(0x100000, 0xEE);
++	memcpy(r.data() + 0x7FC0, "Satellaview BS-X     ", 21);
++	fake_bsx_put(r, 0x80, 0xC957, "22 8F C9 80 22 FF BC 94 AD 8E C9 8F 74 59 10 8F 78 59 10 8F 7C 59 10 8F 80 59 10 "
++	                              "8F 84 59 10 8F 88 59 10 A9 53 47 8F 00 50 10 22 D7 C5 81 22 BC C5 80 22 AA C9 80");
++	fake_bsx_put(r, 0x80, 0xC98E, "6B");   // (LDA $C98E reads 6B 08: the code's own bytes)
++	fake_bsx_put(r, 0x80, 0xC98F, "08 C2 30 A9 00 00 A2 FE 0F 9F 00 50 10 9F 00 50 11 9F 00 50 12 CA CA 10 F0 28 6B");
++	fake_bsx_put(r, 0x94, 0xBCFF, "08 8B F4 00 10 AB AB E2 20 C2 10 A2 6D 09 A9 00 9D 06 50 CA 10 FA "
++	                              "A2 88 13 8E 1E 50 A2 D9 98 8E 6A 59 A9 94 8D 6C 59 A2 31 A4 8E 6D 59 A9 94 8D 6F 59 "
++	                              "AB 22 AA C9 80 28 6B");
++	fake_bsx_put(r, 0x81, 0xC5D7, "DA A2 00 02 BF E9 C5 81 9F A0 5C 10 CA CA 10 F4 FA 6B");
++	for (unsigned i = 0; i < 0x202; i++) r[fake_bsx_lorom(0x81, 0xC5E9) + i] = (uint8_t)(i * 7 + 1);
++	fake_bsx_put(r, 0x80, 0xC5BC, "08 C2 30 A2 12 03 BF D0 C5 80 9F 8C 59 10 CA CA 10 F4 28 6B");
++	for (unsigned i = 0; i < 0x314; i++) r[fake_bsx_lorom(0x80, 0xC5D0) + i] = (uint8_t)(i * 13 + 5);
++	return r;
++}
++
++#endif
+diff --git a/support/netplay/test/test_bsx_save.cpp b/support/netplay/test/test_bsx_save.cpp
+new file mode 100644
+index 0000000..3f67351
+--- /dev/null
++++ b/support/netplay/test/test_bsx_save.cpp
+@@ -0,0 +1,209 @@
++// T3: the BS-X BIOS's save gets netplay.ini's name (support/snes/bsx_save.cpp,
++// SPEC 16.7): the name as the BIOS keeps it, the record's checksum and copy,
++// a new record built from a BIOS (a made-up one with the BIOS's code where
++// the real one has it), another BIOS refused, a valid record's name changed
++// and left alone when it is the same, a damaged record or another size never
++// touched, the BS-X games found.
++// With NP_BSX_BIOS=<the real BIOS> and NP_BSX_REF=<the record the BIOS made
++// itself for a name, NP_BSX_REF_NAME> also: Main's new record is that one.
++#include "../../snes/bsx_save.h"
++#include "fake_bsx_bios.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <vector>
++
++static int checks = 0, fails = 0;
++#define CHECK(c, ...) do { checks++; if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
++
++static std::vector<uint8_t> slurp(const std::string &p)
++{
++	std::vector<uint8_t> d;
++	if (FILE *f = fopen(p.c_str(), "rb"))
++	{
++		uint8_t b[4096];
++		size_t n;
++		while ((n = fread(b, 1, sizeof(b), f)) > 0) d.insert(d.end(), b, b + n);
++		fclose(f);
++	}
++	return d;
++}
++
++static void spit(const std::string &p, const std::vector<uint8_t> &d)
++{
++	FILE *f = fopen(p.c_str(), "wb");
++	if (!f) return;
++	if (!d.empty()) fwrite(d.data(), 1, d.size(), f);
++	fclose(f);
++}
++
++// reseal: the checksum and the copy again after the test changed a byte (as the BIOS does)
++static void reseal(std::vector<uint8_t> &d)
++{
++	uint16_t s = bsx_sram_sum(d.data());
++	d[2] = (uint8_t)~s;
++	d[3] = (uint8_t)(~s >> 8);
++	d[4] = (uint8_t)s;
++	d[5] = (uint8_t)(s >> 8);
++	memcpy(d.data() + BSX_REC_SIZE, d.data(), BSX_REC_SIZE);
++}
++
++static size_t lorom(unsigned bank, unsigned addr) { return fake_bsx_lorom(bank, addr); }
++
++int main()
++{
++	char dir[] = "/tmp/np-bsxsave-XXXXXX";
++	if (!mkdtemp(dir)) { printf("FAIL: no temp folder\n"); return 1; }
++	std::string sav = std::string(dir) + "/game.sav", bios = std::string(dir) + "/bsx_bios.rom";
++	uint8_t code[BSX_NAME_FIELD];
++
++	// the name as the BIOS keeps it: full-width Shift-JIS (Ａ 8260, ａ 8281, ０ 824F, space 8140, ． 8144, − 817C)
++	size_t n = bsx_name_code("Ab 0.-_x", code);
++	static const uint8_t want[] = { 0x82, 0x60, 0x82, 0x82, 0x81, 0x40, 0x82, 0x4F, 0x81, 0x44, 0x81, 0x7C, 0x81, 0x7C, 0x82, 0x98 };
++	CHECK(n == sizeof(want) && !memcmp(code, want, n) && code[n] == 0, "the name's bytes (%zu)", n);
++	// at most 10 characters (the BIOS's own name entry), zeros to the end of the field
++	n = bsx_name_code("Christopher1", code);
++	CHECK(n == 20 && code[20] == 0 && code[21] == 0 && code[18] == 0x82 && code[19] == 0x85, "10 characters: %zu", n);
++	CHECK(bsx_name_code("", code) == 0 && bsx_name_code("åäö", code) == 0, "nothing to write");
++
++	// a new record from a made-up BIOS: the BIOS's defaults, the name, sealed, the copy
++	std::vector<uint8_t> rom = fake_bsx_bios(), s(BSX_SRAM_SIZE, 0x55);
++	CHECK(bsx_sram_new(s.data(), rom, "Alex"), "a new record from the BIOS");
++	CHECK(bsx_sram_valid(s.data()) && s[0] == 'S' && s[1] == 'G', "the new record is not valid");
++	CHECK(!memcmp(s.data(), s.data() + BSX_REC_SIZE, BSX_REC_SIZE), "the copy differs");
++	bsx_name_code("Alex", code);
++	CHECK(!memcmp(s.data() + BSX_NAME_AT, code, BSX_NAME_FIELD), "the name");
++	CHECK(s[0x1E] == 0x88 && s[0x1F] == 0x13, "the money: %02X %02X", s[0x1E], s[0x1F]);
++	CHECK(s[0x96A] == 0xD9 && s[0x96B] == 0x98 && s[0x96C] == 0x94 && s[0x96D] == 0x31 && s[0x96E] == 0xA4 && s[0x96F] == 0x94, "the pointers");
++	bool words = true;
++	for (size_t a = 0x974; a <= 0x988; a += 4) words = words && s[a] == 0x6B && s[a + 1] == 0x08 && s[a + 2] == 0 && s[a + 3] == 0;
++	CHECK(words, "the six words");
++	CHECK(!memcmp(s.data() + 0xCA0, rom.data() + lorom(0x81, 0xC5E9), 0x202) && !memcmp(s.data() + 0x98C, rom.data() + lorom(0x80, 0xC5D0), 0x314), "the tables");
++	size_t other = 0;
++	for (size_t i = 0; i < BSX_REC_SIZE; i++)
++	{
++		bool known = i < 0x1C || (i >= 0x1E && i < 0x20) || (i >= 0x96A && i < 0x98A) || (i >= 0x98C && i < 0xCA0 + 0x202);
++		if (!known && s[i]) other++;
++	}
++	CHECK(other == 0 && std::vector<uint8_t>(s.begin() + 0x6000, s.end()) == std::vector<uint8_t>(0x2000, 0), "%zu other bytes set", other);
++	// the checksum by hand: bytes 2..5 as FF FF 00 00
++	unsigned sum = 0x1FE;
++	for (size_t i = 0; i < BSX_REC_SIZE; i++) if (i < 2 || i > 5) sum += s[i];
++	CHECK((uint16_t)sum == (s[4] | s[5] << 8) && (uint16_t)~sum == (s[2] | s[3] << 8), "the checksum by hand");
++	// a copier's 512 bytes first: the same record
++	std::vector<uint8_t> hdr(0x200, 0), t(BSX_SRAM_SIZE);
++	hdr.insert(hdr.end(), rom.begin(), rom.end());
++	CHECK(bsx_sram_new(t.data(), hdr, "Alex") && t == s, "with a copier's header");
++	// another BIOS (one byte of its code otherwise): no record
++	std::vector<uint8_t> other_rom = rom;
++	other_rom[lorom(0x81, 0xC5D7) + 9] ^= 1;
++	CHECK(!bsx_sram_new(t.data(), other_rom, "Alex"), "another BIOS made a record");
++	CHECK(!bsx_sram_new(t.data(), std::vector<uint8_t>(0x8000, 0), "Alex"), "a short file made a record");
++
++	// any byte changed: not valid
++	t = s;
++	t[0x100] ^= 1;
++	CHECK(!bsx_sram_valid(t.data()), "a changed byte still valid");
++	t = s;
++	t[2] ^= 0x10;
++	CHECK(!bsx_sram_valid(t.data()), "a wrong complement still valid");
++
++	// the name changed in a valid record: the rest stays, the copy follows
++	t = s;
++	t[0x1E] = 0x34;   // the BIOS's own (the money)
++	reseal(t);
++	CHECK(bsx_sram_put_name(t.data(), t.size(), "Robin-2"), "put_name");
++	bsx_name_code("Robin-2", code);
++	CHECK(bsx_sram_valid(t.data()) && !memcmp(t.data() + BSX_NAME_AT, code, BSX_NAME_FIELD) && t[0x1E] == 0x34 &&
++	      !memcmp(t.data(), t.data() + BSX_REC_SIZE, BSX_REC_SIZE), "the name, the money or the copy");
++	t[0x200] ^= 1;
++	std::vector<uint8_t> before = t;
++	CHECK(!bsx_sram_put_name(t.data(), t.size(), "Alex") && t == before, "put_name on a damaged record");
++
++	// the save file: none -> a new record from the BIOS file
++	spit(bios, rom);
++	unlink(sav.c_str());
++	std::string why;
++	CHECK(bsx_save_name(sav, "Alex", bios, &why) == "new", "no save: %s", why.c_str());
++	CHECK(slurp(sav) == s, "the new save is not the record");
++	struct stat st {};
++	CHECK(stat((sav + ".new").c_str(), &st) != 0, "a .new left behind");
++	// the same name: not written again
++	struct stat a {}, b {};
++	stat(sav.c_str(), &a);
++	CHECK(bsx_save_name(sav, "Alex", bios) == "same", "the same name");
++	stat(sav.c_str(), &b);
++	CHECK(a.st_ino == b.st_ino && slurp(sav) == s, "the same name wrote the file");
++	// another name: the record keeps the rest (the BIOS's money)
++	std::vector<uint8_t> d = s;
++	d[0x1E] = 0x99;
++	reseal(d);
++	spit(sav, d);
++	CHECK(bsx_save_name(sav, "Kim", bios, &why) == "name", "another name: %s", why.c_str());
++	std::vector<uint8_t> e = slurp(sav);
++	bsx_name_code("Kim", code);
++	CHECK(e.size() == BSX_SRAM_SIZE && bsx_sram_valid(e.data()) && !memcmp(e.data() + BSX_NAME_AT, code, BSX_NAME_FIELD) && e[0x1E] == 0x99,
++	      "the name changed, the money kept");
++	// a shorter name over a longer one: the old letters gone
++	CHECK(bsx_save_name(sav, "Christopher", bios) == "name" && bsx_save_name(sav, "Al", bios) == "name", "a long name, then a short one");
++	e = slurp(sav);
++	CHECK(e[BSX_NAME_AT + 4] == 0 && e[BSX_NAME_AT + 19] == 0 && bsx_sram_valid(e.data()), "the old letters stayed");
++	// blank saves (the core's $FF, an empty file, zeros): a new record
++	spit(sav, std::vector<uint8_t>(BSX_SRAM_SIZE, 0xFF));
++	CHECK(bsx_save_name(sav, "Alex", bios) == "new" && slurp(sav) == s, "an all-$FF save");
++	spit(sav, std::vector<uint8_t>());
++	CHECK(bsx_save_name(sav, "Alex", bios) == "new" && slurp(sav) == s, "an empty save");
++	spit(sav, std::vector<uint8_t>(BSX_SRAM_SIZE, 0x00));
++	CHECK(bsx_save_name(sav, "Alex", bios) == "new", "an all-zero save");
++	// blank, but no BIOS file or another BIOS: nothing (the BIOS asks as always)
++	unlink(sav.c_str());
++	CHECK(bsx_save_name(sav, "Alex", std::string(dir) + "/none.rom", &why) == "" && stat(sav.c_str(), &st) != 0, "no BIOS made a save");
++	spit(bios, other_rom);
++	CHECK(bsx_save_name(sav, "Alex", bios, &why) == "" && stat(sav.c_str(), &st) != 0, "another BIOS made a save: %s", why.c_str());
++	// a damaged record: left alone (the BIOS takes its copy)
++	d = s;
++	d[0x300] ^= 0x55;
++	spit(sav, d);
++	CHECK(bsx_save_name(sav, "Kim", bios) == "" && slurp(sav) == d, "a damaged record was touched");
++	// another size: left alone
++	std::vector<uint8_t> odd(8192, 0x12);
++	spit(sav, odd);
++	CHECK(bsx_save_name(sav, "Kim", bios) == "" && slurp(sav) == odd, "another size was touched");
++	// no name: nothing
++	unlink(sav.c_str());
++	CHECK(bsx_save_name(sav, "", bios) == "" && stat(sav.c_str(), &st) != 0, "no name made a save");
++
++	// the BS-X games: .bs, or the BIOS's header (with or without a copier's 512 bytes)
++	std::string bs = std::string(dir) + "/game.BS", rom1 = std::string(dir) + "/bios1.rom", smc = std::string(dir) + "/bios.smc";
++	spit(bs, std::vector<uint8_t>(16, 0));
++	std::vector<uint8_t> r(0x10000, 0);
++	memcpy(r.data() + 0x7FC0, "Satellaview BS-X     ", 21);
++	spit(rom1, r);
++	std::vector<uint8_t> h(0x200, 0);
++	h.insert(h.end(), r.begin(), r.end());
++	spit(smc, h);
++	CHECK(bsx_rom_is_bsx(bs) && bsx_rom_is_bsx(rom1) && bsx_rom_is_bsx(smc), "a BS-X game not found");
++	r[0x7FC0] = 'X';
++	spit(rom1, r);
++	CHECK(!bsx_rom_is_bsx(rom1) && !bsx_rom_is_bsx(std::string(dir) + "/none.sfc"), "another game taken for BS-X");
++
++	// the real BIOS (local only): Main's new record is the BIOS's own
++	const char *rb = getenv("NP_BSX_BIOS"), *ref = getenv("NP_BSX_REF");
++	if (rb && *rb && ref && *ref)
++	{
++		std::vector<uint8_t> real = slurp(rb), want_rec = slurp(ref), got(BSX_SRAM_SIZE);
++		const char *nm = getenv("NP_BSX_REF_NAME") ? getenv("NP_BSX_REF_NAME") : "AB";
++		CHECK(bsx_sram_new(got.data(), real, nm), "the real BIOS: no record");
++		CHECK(want_rec.size() >= 0x6000 && !memcmp(got.data(), want_rec.data(), 0x6000), "the real BIOS: not the BIOS's own record");
++	}
++	else printf("test_bsx_save: no NP_BSX_BIOS/NP_BSX_REF, the real BIOS skipped\n");
++
++	for (const std::string &p : { sav, bios, bs, rom1, smc }) unlink(p.c_str());
++	rmdir(dir);
++	printf("%s test_bsx_save: %d checks, %d failed\n", fails ? "FAIL" : "PASS", checks, fails);
++	return fails ? 1 : 0;
++}
+diff --git a/support/netplay/test/test_member.cpp b/support/netplay/test/test_member.cpp
+index 5b57639..6e24a56 100644
+--- a/support/netplay/test/test_member.cpp
++++ b/support/netplay/test/test_member.cpp
+@@ -1,19 +1,27 @@
+ // T3: the member card (member.cpp, SPEC.md 7, Members) against a real
+-// netplay-server (NP_BSX_SERVER=host:port with members=on; without it the
+-// test says so and passes): the key made once (64 hex digits, 0600) and the
++// netplay-server (NP_BSX_SERVER=<a netplay-server binary>, started here with
++// members=on; without one, or one without member cards, the test says so and
++// passes): the key made once (64 hex digits, 0600) and the
+ // same card after that; a login with a ticket, kept; forgotten and given
+ // anew; another card asking for the same name gets another; a damaged key
+ // is never replaced; member=off.
+ #include "../member.h"
+ 
++#include <chrono>
++#include <csignal>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <ctime>
++#include <fstream>
+ #include <string>
+ #include <sys/stat.h>
++#include <sys/wait.h>
++#include <thread>
+ #include <unistd.h>
+ 
++#include "../http_req.h"
++
+ static int fails = 0;
+ #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
+ 
+@@ -27,20 +35,61 @@ static std::string read_file(const std::string &p)
+ 	return std::string(b, n);
+ }
+ 
++static pid_t run_server(const char *bin, const std::string &ini)
++{
++	pid_t pid = fork();
++	if (pid == 0)
++	{
++		if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) _exit(126);
++		execl(bin, bin, "-config", ini.c_str(), (char *)nullptr);
++		_exit(127);
++	}
++	return pid;
++}
++
++static int test(MemberServer ms);
++
+ int main()
+ {
+-	const char *srv = getenv("NP_BSX_SERVER");
+-	if (!srv || !*srv)
++	const char *bin = getenv("NP_BSX_SERVER");
++	struct stat sb;
++	if (!bin || stat(bin, &sb))
+ 	{
+-		printf("test_member: no NP_BSX_SERVER, the server part skipped\n");
++		printf("SKIP test_member: NP_BSX_SERVER not set or missing\n");
+ 		return 0;
+ 	}
+-	std::string hp = srv;
+-	MemberServer ms;
+-	size_t c = hp.rfind(':');
+-	ms.host = hp.substr(0, c);
+-	ms.port = (uint16_t)atoi(hp.substr(c + 1).c_str());
+-	ms.key = getenv("NP_BSX_KEY") ? getenv("NP_BSX_KEY") : "k";
++	char tmpl[] = "/tmp/test_member.XXXXXX";
++	if (!mkdtemp(tmpl)) { printf("FAIL: no temp folder\n"); return 1; }
++	std::string sdir = tmpl;
++	std::ofstream(sdir + "/netplay-server.ini") << "port=47876\nkey=k\nmembers=on\nbsx=off\n";
++	pid_t pid = run_server(bin, sdir + "/netplay-server.ini");
++	// up to 10 s for the server (a slow start), then /hello: 404 is a server without member cards
++	auto never = [] { return false; };
++	int code = -1;
++	std::string body;
++	for (int i = 0; i < 100 && code < 0; i++)
++	{
++		std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		code = http_request("127.0.0.1", 47876, "GET", "/hello?key=k", "", nullptr, &body, 1024, never);
++	}
++	int r = 0;
++	if (code != 200) printf("SKIP test_member: %s has no member cards (/hello: %d)\n", bin, code);
++	else
++	{
++		MemberServer ms;
++		ms.host = "127.0.0.1";
++		ms.port = 47876;
++		ms.key = "k";
++		r = test(ms);
++	}
++	kill(pid, SIGTERM);
++	waitpid(pid, nullptr, 0);
++	if (system(("rm -rf " + sdir).c_str())) printf("test_member: %s left\n", sdir.c_str());
++	return r;
++}
++
++static int test(MemberServer ms)
++{
+ 	// a name of its own each run (the server may have seen earlier runs)
+ 	char nm[13];
+ 	snprintf(nm, sizeof(nm), "T%06x", (unsigned)(getpid() ^ time(nullptr)) & 0xFFFFFF);
+diff --git a/support/netplay/test/udp_harness.cpp b/support/netplay/test/udp_harness.cpp
+index bbe90e9..74cb8cd 100644
+--- a/support/netplay/test/udp_harness.cpp
++++ b/support/netplay/test/udp_harness.cpp
+@@ -28,6 +28,8 @@
+ #include "../../../user_io.h"
+ #include "../../arcade/mra_loader.h"
+ #include "fake_fpga.h"
++#include "fake_bsx_bios.h"
++#include "../../snes/bsx_save.h"
+ 
+ using namespace netplay;
+ 
+@@ -183,6 +185,19 @@ const char *getFullPath(const char *name)
+ // the SD card's root (the town starts a server game from _Netplay)
+ const char *getRootDir() { return workdir.c_str(); }
+ 
++// as file_io.cpp: saves/<core>/<the game's name>.sav (a BS-X game's save gets the name, SPEC 16.7)
++void FileGenerateSavePath(const char *name, char *out_name, int ext_replace)
++{
++	const char *p = strrchr(name, '/');
++	std::string f = p ? p + 1 : name;
++	size_t dot = f.rfind('.');
++	if (ext_replace && dot != std::string::npos) f.resize(dot);
++	std::string dir = workdir + "/saves/" + (snes ? "SNES" : gb2p ? "GAMEBOY2P" : gba ? "GBA" : "NES");
++	mkdir((workdir + "/saves").c_str(), 0755);
++	mkdir(dir.c_str(), 0755);
++	snprintf(out_name, 1024, "%s/%s.sav", dir.c_str(), f.c_str());
++}
++
+ static std::string osd_log;                 // every OSD message, for the checks
+ void Info(const char *message, int, int, int, int) { printf("[osd] %s\n", message); fflush(stdout); osd_log += message; osd_log += "\n"; }
+ static bool log_has(const char *text) { return osd_log.find(text) != std::string::npos; }
+@@ -793,6 +808,76 @@ static int own_sockets()
+ 	return n;
+ }
+ 
++// bsxsave: a BS-X game's save gets netplay.ini's name through Main's file
++// hook (netplay_note_file, SPEC 16.7): the BIOS next to the game or in the
++// core's folder, the save under saves/SNES, the name changed, nothing with
++// bsx=off, without name=, without the save mounted, or for another game.
++static int run_bsx_save()
++{
++	snes = true;
++	char tmpl[] = "/tmp/np-bsxhook-XXXXXX";
++	if (!mkdtemp(tmpl)) return 1;
++	workdir = tmpl;
++	int fails = 0;
++	auto check = [&](bool ok, const char *what) { printf("%s bsxsave: %s\n", ok ? "PASS" : "FAIL", what); if (!ok) fails++; };
++	auto ini = [](const char *text) { FILE *f = fopen(getFullPath("netplay.ini"), "w"); fputs(text, f); fclose(f); };
++	auto slurp = [](const std::string &p) {
++		std::vector<uint8_t> d;
++		if (FILE *f = fopen(p.c_str(), "rb")) { uint8_t b[4096]; size_t n; while ((n = fread(b, 1, sizeof(b), f)) > 0) d.insert(d.end(), b, b + n); fclose(f); }
++		return d;
++	};
++	auto spit = [](const std::string &p, const std::vector<uint8_t> &d) { FILE *f = fopen(p.c_str(), "wb"); if (f) { fwrite(d.data(), 1, d.size(), f); fclose(f); } };
++	auto named = [&](const std::string &sav, const char *name) {
++		std::vector<uint8_t> d = slurp(sav);
++		uint8_t code[BSX_NAME_FIELD];
++		bsx_name_code(name, code);
++		return d.size() == BSX_SRAM_SIZE && bsx_sram_valid(d.data()) && !memcmp(d.data() + BSX_NAME_AT, code, BSX_NAME_FIELD);
++	};
++	mkdir(getFullPath("games"), 0755);
++	mkdir(getFullPath("games/SNES"), 0755);
++	mkdir(getFullPath("games/SNES/Satellaview"), 0755);
++	spit(getFullPath("games/SNES/Satellaview/actraiser.bs"), std::vector<uint8_t>(0x100000, 0xFF));
++	spit(getFullPath("games/SNES/bsx_bios.rom"), fake_bsx_bios());
++	std::string sav = workdir + "/saves/SNES/actraiser.sav";
++
++	ini("[netplay]\nname=Alex\n");
++	netplay_note_file("games/SNES/Satellaview/actraiser.bs", 1, 0);
++	struct stat st;
++	check(stat(sav.c_str(), &st) != 0, "no save made when the core mounts none");
++	netplay_note_file("games/SNES/Satellaview/actraiser.bs", 1, 1);
++	check(named(sav, "Alex"), "a new record with the name (the BIOS from the core's folder)");
++	ini("[netplay]\nname=Kim\n");
++	netplay_note_file("games/SNES/Satellaview/actraiser.bs", 1, 1);
++	check(named(sav, "Kim"), "the name changed");
++	ini("[netplay]\nname=Robin\nbsx=off\n");
++	netplay_note_file("games/SNES/Satellaview/actraiser.bs", 1, 1);
++	check(named(sav, "Kim"), "bsx=off: left alone");
++	ini("[netplay]\n");
++	netplay_note_file("games/SNES/Satellaview/actraiser.bs", 1, 1);
++	check(named(sav, "Kim"), "no name=: left alone");
++	ini("[netplay]\nname=Robin\n");
++	netplay_note_file("games/SNES/Satellaview/actraiser.bs", 2, 1);
++	check(named(sav, "Kim"), "another slot: left alone");
++	// a BIOS next to the game comes first (as user_io_file_tx takes it): one that Main does not know makes nothing
++	unlink(sav.c_str());
++	std::vector<uint8_t> other = fake_bsx_bios();
++	other[0x45BC] ^= 1;
++	spit(getFullPath("games/SNES/Satellaview/bsx_bios.rom"), other);
++	netplay_note_file("games/SNES/Satellaview/actraiser.bs", 1, 1);
++	check(stat(sav.c_str(), &st) != 0, "the BIOS next to the game is taken (another one: no record)");
++	// the BIOS loaded on its own: its own save
++	spit(getFullPath("games/SNES/bios.sfc"), fake_bsx_bios());
++	netplay_note_file("games/SNES/bios.sfc", 1, 1);
++	check(named(workdir + "/saves/SNES/bios.sav", "Robin"), "the BIOS loaded on its own");
++	// another game: no save
++	make_rom(getFullPath("games/SNES/other.sfc"));
++	netplay_note_file("games/SNES/other.sfc", 1, 1);
++	check(stat((workdir + "/saves/SNES/other.sav").c_str(), &st) != 0, "another game: no save");
++	if (fails) printf("bsxsave: files in %s\n", tmpl);
++	else if (system((std::string("rm -rf ") + tmpl).c_str())) printf("bsxsave: %s left\n", tmpl);
++	return fails ? 1 : 0;
++}
++
+ // NP_PLAIN: the upstream core of the same name. netplay.ini says host, but
+ // Main must not start: no socket, no netplay message on the OSD.
+ static int run_plain(const char *ext)
+@@ -824,6 +909,7 @@ int main(int argc, char **argv)
+ 	two = gb2p && getenv("NP_TWO") != nullptr;
+ 	const char *sysdir = gb2p ? "GAMEBOY2P" : snes ? "SNES" : "NES", *ext = gb2p ? ".gb" : snes ? ".sfc" : ".nes";
+ 	if (argc == 4 && !strcmp(argv[1], "makerom")) { make_rom(argv[2], atoi(argv[3])); return 0; }
++	if (argc == 2 && !strcmp(argv[1], "bsxsave")) return run_bsx_save();
+ 	if (argc == 3 && !strcmp(argv[1], "makerom")) { make_rom(argv[2]); return 0; }
+ 	if (argc != 4) { fprintf(stderr, "usage: udp_harness <host|join> <workdir> <frames>\n"); return 2; }
+ 	bool host = !strcmp(argv[1], "host");
+diff --git a/support/snes/bsx_save.cpp b/support/snes/bsx_save.cpp
+new file mode 100644
+index 0000000..7ea66e4
+--- /dev/null
++++ b/support/snes/bsx_save.cpp
+@@ -0,0 +1,235 @@
++// The BS-X BIOS's save (SPEC 16.7): see bsx_save.h.
++
++#include "bsx_save.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
++#include <strings.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++uint16_t bsx_sram_sum(const uint8_t *rec)
++{
++	// the BIOS ($80:C9AA) sums with FF FF 00 00 at 2..5; a sealed record's
++	// complement and checksum there add up to the same
++	static const uint8_t at[4] = { 0xFF, 0xFF, 0x00, 0x00 };
++	uint16_t s = 0;
++	for (size_t i = 0; i < BSX_REC_SIZE; i++)
++		s = (uint16_t)(s + ((i >= 2 && i <= 5) ? at[i - 2] : rec[i]));
++	return s;
++}
++
++bool bsx_sram_valid(const uint8_t *rec)
++{
++	if (rec[0] != 'S' || rec[1] != 'G') return false;
++	uint16_t s = bsx_sram_sum(rec);
++	uint16_t sum = rec[4] | rec[5] << 8, inv = rec[2] | rec[3] << 8;
++	return sum == s && inv == (uint16_t)~s;
++}
++
++// seal: the checksum and its complement, and the copy at 3000h ($80:C9AA, $80:CA1B)
++static void seal(uint8_t *sram)
++{
++	uint16_t s = bsx_sram_sum(sram);
++	sram[2] = (uint8_t)~s;
++	sram[3] = (uint8_t)(~s >> 8);
++	sram[4] = (uint8_t)s;
++	sram[5] = (uint8_t)(s >> 8);
++	memcpy(sram + BSX_REC_SIZE, sram, BSX_REC_SIZE);
++}
++
++size_t bsx_name_code(const char *name, uint8_t out[BSX_NAME_FIELD])
++{
++	// the BIOS's name entry ($94:BAE1): full-width Shift-JIS; no underscore
++	// there, so _ becomes the minus sign
++	memset(out, 0, BSX_NAME_FIELD);
++	size_t n = 0, chars = 0;
++	for (const char *p = name; *p && chars < BSX_NAME_MAX; p++)
++	{
++		char c = *p;
++		uint8_t hi = 0x82, lo;
++		if (c >= 'A' && c <= 'Z') lo = (uint8_t)(0x60 + (c - 'A'));
++		else if (c >= 'a' && c <= 'z') lo = (uint8_t)(0x81 + (c - 'a'));
++		else if (c >= '0' && c <= '9') lo = (uint8_t)(0x4F + (c - '0'));
++		else if (c == ' ') { hi = 0x81; lo = 0x40; }
++		else if (c == '.') { hi = 0x81; lo = 0x44; }
++		else if (c == '-' || c == '_') { hi = 0x81; lo = 0x7C; }
++		else continue;
++		out[n++] = hi;
++		out[n++] = lo;
++		chars++;
++	}
++	return n;
++}
++
++bool bsx_sram_put_name(uint8_t *sram, size_t size, const char *name)
++{
++	if (size < 2 * BSX_REC_SIZE || !bsx_sram_valid(sram)) return false;
++	bsx_name_code(name, sram + BSX_NAME_AT);
++	seal(sram);
++	return true;
++}
++
++// The BIOS's code that makes a new record, as Main knows it (the BIOS file
++// is LoROM: $bb:aaaa is at (bb & 7F) * 8000h + (aaaa & 7FFFh)). "??" are the
++// values Main reads there. Another BIOS (its code elsewhere or otherwise):
++// no new record from Main.
++struct Code { uint8_t bank; uint16_t addr; const char *bytes; };
++static const Code new_record[] = {
++	// $80:C957, a blank SRAM: zeros, the defaults, six words, "SG", two tables, sealed
++	{ 0x80, 0xC957, "22 8F C9 80 22 FF BC 94 AD 8E C9 8F 74 59 10 8F 78 59 10 8F 7C 59 10 8F 80 59 10 "
++	                "8F 84 59 10 8F 88 59 10 A9 53 47 8F 00 50 10 22 D7 C5 81 22 BC C5 80 22 AA C9 80" },
++	// $80:C98F: 0..2FFFh zero
++	{ 0x80, 0xC98F, "08 C2 30 A9 00 00 A2 FE 0F 9F 00 50 10 9F 00 50 11 9F 00 50 12 CA CA 10 F0 28 6B" },
++	// $94:BCFF: 6..973h zero, the money at 1Eh, a pointer at 96Ah and one at 96Dh, sealed
++	{ 0x94, 0xBCFF, "08 8B F4 00 10 AB AB E2 20 C2 10 A2 6D 09 A9 00 9D 06 50 CA 10 FA "
++	                "A2 ?? ?? 8E 1E 50 A2 ?? ?? 8E 6A 59 A9 ?? 8D 6C 59 A2 ?? ?? 8E 6D 59 A9 ?? 8D 6F 59 "
++	                "AB 22 AA C9 80 28 6B" },
++	// $81:C5D7: 202h bytes from $81:C5E9 to 0CA0h
++	{ 0x81, 0xC5D7, "DA A2 00 02 BF E9 C5 81 9F A0 5C 10 CA CA 10 F4 FA 6B" },
++	// $80:C5BC: 314h bytes from $80:C5D0 to 098Ch
++	{ 0x80, 0xC5BC, "08 C2 30 A2 12 03 BF D0 C5 80 9F 8C 59 10 CA CA 10 F4 28 6B" },
++};
++
++static size_t lorom(uint8_t bank, uint16_t addr) { return ((size_t)(bank & 0x7F) << 15) | (addr & 0x7FFF); }
++
++// matches: the BIOS has these bytes at bank:addr; the "??" bytes appended to got
++static bool matches(const std::vector<uint8_t> &rom, const Code &c, std::vector<uint8_t> *got)
++{
++	size_t at = lorom(c.bank, c.addr);
++	for (const char *p = c.bytes; *p; )
++	{
++		while (*p == ' ') p++;
++		if (!*p) break;
++		if (at >= rom.size()) return false;
++		if (p[0] == '?') got->push_back(rom[at]);
++		else if (rom[at] != (uint8_t)strtoul(std::string(p, 2).c_str(), nullptr, 16)) return false;
++		at++;
++		p += 2;
++	}
++	return true;
++}
++
++bool bsx_sram_new(uint8_t *sram, const std::vector<uint8_t> &bios, const char *name)
++{
++	// (a copier's 512 bytes first)
++	std::vector<uint8_t> cut;
++	const std::vector<uint8_t> *rom = &bios;
++	if ((bios.size() & 0x3FF) == 0x200) { cut.assign(bios.begin() + 0x200, bios.end()); rom = &cut; }
++	std::vector<uint8_t> v;
++	for (const Code &c : new_record) if (!matches(*rom, c, &v)) return false;
++	const size_t words = lorom(0x80, 0xC98E), tab1 = lorom(0x81, 0xC5E9), tab2 = lorom(0x80, 0xC5D0);
++	if (v.size() != 8 || rom->size() < words + 2 || rom->size() < tab1 + 0x202 || rom->size() < tab2 + 0x314) return false;
++
++	memset(sram, 0, BSX_SRAM_SIZE);
++	sram[0x1E] = v[0];                     // the money (5000)
++	sram[0x1F] = v[1];
++	sram[0x96A] = v[2];                    // two long pointers
++	sram[0x96B] = v[3];
++	sram[0x96C] = v[4];
++	sram[0x96D] = v[5];
++	sram[0x96E] = v[6];
++	sram[0x96F] = v[7];
++	for (size_t a = 0x974; a <= 0x988; a += 4)   // LDA $C98E: the BIOS's own two bytes there (bank $80 at the start)
++		memcpy(sram + a, rom->data() + words, 2);
++	sram[0] = 'S';
++	sram[1] = 'G';
++	memcpy(sram + 0xCA0, rom->data() + tab1, 0x202);
++	memcpy(sram + 0x98C, rom->data() + tab2, 0x314);
++	bsx_name_code(name, sram + BSX_NAME_AT);   // the name entry ($94:BA82)
++	seal(sram);
++	return true;
++}
++
++static bool read_file(const std::string &path, std::vector<uint8_t> *d, size_t max, bool *exists)
++{
++	d->clear();
++	*exists = false;
++	FILE *f = fopen(path.c_str(), "rb");
++	if (!f) return true;
++	*exists = true;
++	struct stat st {};
++	bool ok = fstat(fileno(f), &st) == 0 && st.st_size >= 0 && (size_t)st.st_size <= max;
++	if (ok)
++	{
++		d->resize((size_t)st.st_size);
++		ok = d->empty() || fread(d->data(), 1, d->size(), f) == d->size();
++	}
++	fclose(f);
++	return ok;
++}
++
++static bool blank(const std::vector<uint8_t> &d)
++{
++	if (d.empty()) return true;
++	for (uint8_t b : d) if (b != d[0]) return false;
++	return d[0] == 0x00 || d[0] == 0xFF;
++}
++
++// written whole to .new, flushed, then renamed: a power cut leaves the old
++// save or the new one, never half of it
++static bool write_whole(const std::string &path, const std::vector<uint8_t> &d)
++{
++	std::string tmp = path + ".new";
++	int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
++	if (fd < 0) return false;
++	bool ok = write(fd, d.data(), d.size()) == (ssize_t)d.size() && fsync(fd) == 0;
++	close(fd);
++	if (!ok || rename(tmp.c_str(), path.c_str()) != 0)
++	{
++		unlink(tmp.c_str());
++		return false;
++	}
++	return true;
++}
++
++std::string bsx_save_name(const std::string &sav, const char *name, const std::string &bios, std::string *why)
++{
++	std::string w;
++	if (!why) why = &w;
++	why->clear();
++	uint8_t code[BSX_NAME_FIELD];
++	if (!name || !bsx_name_code(name, code)) { *why = "no name"; return ""; }
++	std::vector<uint8_t> d;
++	bool exists;
++	if (!read_file(sav, &d, 1 << 20, &exists)) { *why = "cannot read the save"; return ""; }
++	if (blank(d))
++	{
++		std::vector<uint8_t> rom;
++		bool have;
++		if (!read_file(bios, &rom, 8 << 20, &have) || !have) { *why = "no BIOS file to make a record from"; return ""; }
++		d.assign(BSX_SRAM_SIZE, 0);
++		if (!bsx_sram_new(d.data(), rom, name)) { *why = "not a BIOS whose new record Main knows"; return ""; }
++		if (!write_whole(sav, d)) { *why = "cannot write the save"; return ""; }
++		return "new";
++	}
++	if (d.size() != BSX_SRAM_SIZE) { *why = "not a BS-X save (its size)"; return ""; }
++	// the BIOS takes the copy when the record is damaged: only a valid one is changed
++	if (!bsx_sram_valid(d.data())) { *why = "the record is damaged (the BIOS mends it)"; return ""; }
++	size_t n = strnlen((const char *)code, BSX_NAME_FIELD);
++	if (!memcmp(d.data() + BSX_NAME_AT, code, n + 1)) return "same";
++	bsx_sram_put_name(d.data(), d.size(), name);
++	if (!write_whole(sav, d)) { *why = "cannot write the save"; return ""; }
++	return "name";
++}
++
++bool bsx_rom_is_bsx(const std::string &path)
++{
++	const char *ext = strrchr(path.c_str(), '.');
++	if (ext && !strcasecmp(ext, ".bs")) return true;
++	FILE *f = fopen(path.c_str(), "rb");
++	if (!f) return false;
++	struct stat st {};
++	char hdr[21] = {};
++	bool yes = false;
++	if (fstat(fileno(f), &st) == 0)
++	{
++		long at = 0x7FC0 + ((st.st_size & 0x3FF) == 0x200 ? 0x200 : 0);
++		yes = st.st_size > at + 21 && fseek(f, at, SEEK_SET) == 0 && fread(hdr, 1, 21, f) == 21 &&
++		      !memcmp(hdr, "Satellaview BS-X     ", 21);
++	}
++	fclose(f);
++	return yes;
++}
+diff --git a/support/snes/bsx_save.h b/support/snes/bsx_save.h
+new file mode 100644
+index 0000000..0b69008
+--- /dev/null
++++ b/support/snes/bsx_save.h
+@@ -0,0 +1,59 @@
++// The BS-X BIOS's save (SPEC 16.7): netplay.ini's name in the BIOS's own
++// record, so the BIOS has the name and never asks for one.
++//
++// The core's .sav of a BS-X game is the BIOS's 32 KB SRAM ($10-17:5000-5FFF,
++// offset (bank-$10)*$1000 + addr-$5000). The record (the BIOS, $80:C8F7 and
++// $80:C9AA): "SG" at 0, the checksum's complement at 2, the checksum at 4
++// (the 16-bit sum of bytes 0..2FFFh, bytes 2..5 counted as FF FF 00 00), the
++// name at 6 (full-width Shift-JIS, at most 10 characters, then a 0; the field
++// ends at 1Bh), and a copy of 0..2FFFh at 3000h, which the BIOS takes when
++// the record is damaged.
++// No MiSTer calls: the x86 tests build it as it is.
++#ifndef BSX_SAVE_H
++#define BSX_SAVE_H
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++enum
++{
++	BSX_SRAM_SIZE = 0x8000,   // the .sav
++	BSX_REC_SIZE  = 0x3000,   // the record (and its copy at 3000h)
++	BSX_NAME_AT   = 6,
++	BSX_NAME_FIELD = 22,      // 6..1Bh
++	BSX_NAME_MAX  = 10        // characters (the BIOS's own name entry takes 10)
++};
++
++// bsx_sram_sum: the record's checksum.
++uint16_t bsx_sram_sum(const uint8_t *rec);
++// bsx_sram_valid: "SG", the checksum and its complement right.
++bool bsx_sram_valid(const uint8_t *rec);
++// bsx_name_code: an ASCII name (netplay.ini's, cleaned: letters, digits,
++// space, -_.) as the BIOS keeps it: full-width Shift-JIS, at most 10, then
++// zeros to the end of the field. Returns the name's bytes (without the 0).
++size_t bsx_name_code(const char *name, uint8_t out[BSX_NAME_FIELD]);
++// bsx_sram_put_name: the name in a valid record, the checksum and the copy
++// anew. false (and nothing changed) when the record is not valid.
++bool bsx_sram_put_name(uint8_t *sram, size_t size, const char *name);
++// bsx_sram_new: the record the BIOS makes for a new player (from a blank
++// SRAM: $80:C957) and its name entry, built from the BIOS file as the BIOS
++// does it: zeros, "SG", the money and two pointers ($94:BCFF), six words
++// ($80:C95F), its two tables ($81:C5D7, $80:C5BC), the name, sealed.
++// false when the BIOS's code there is not what Main knows (another BIOS):
++// then nothing is made, and the BIOS asks for the name as always.
++bool bsx_sram_new(uint8_t *sram, const std::vector<uint8_t> &bios, const char *name);
++
++// bsx_save_name: the core's save at sav gets the name before the core mounts
++// it. A valid record: the name (only when it differs). Missing or blank
++// (empty, all $00 or all $FF): a new record from the BIOS file at bios.
++// Anything else (another size, a damaged record) is left alone. Written whole,
++// then renamed. Returns what it did: "name", "new", "same", or "" (nothing,
++// why in *why).
++std::string bsx_save_name(const std::string &sav, const char *name, const std::string &bios, std::string *why = nullptr);
++
++// bsx_rom_is_bsx: a .bs game, or a BS-X BIOS loaded on its own (its header).
++bool bsx_rom_is_bsx(const std::string &path);
++
++#endif
+-- 
+2.43.0
+

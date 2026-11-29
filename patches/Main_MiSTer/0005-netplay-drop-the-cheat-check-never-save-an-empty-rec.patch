@@ -1,7 +1,7 @@
 From 5b304ccfcc4051ce3545d76f525541ab160f1a81 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sat, 31 Oct 2026 21:25:52 +0100
-Subject: [PATCH 05/42] netplay: drop the cheat check, never save an empty
+Subject: [PATCH 005/106] netplay: drop the cheat check, never save an empty
  recording
 
 The Cheats Enabled option is hidden when the game has no cheat file and then

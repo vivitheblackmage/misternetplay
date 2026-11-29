@@ -1,0 +1,65 @@
+From b208299867407bff164395ea3b5dbd1a77466508 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 23:06:16 +0100
+Subject: [PATCH 096/106] BS-X: the member card's ticket before the first
+ broadcast request (after a core load a request without it got the name with a
+ ~, a second player in town)
+---
+ support/netplay/member.cpp | 6 ++++++
+ support/netplay/member.h   | 2 ++
+ support/snes/bsx_net.cpp   | 9 +++++++++
+ 3 files changed, 17 insertions(+)
+
+diff --git a/support/netplay/member.cpp b/support/netplay/member.cpp
+index 76052b7..5d2b1a4 100644
+--- a/support/netplay/member.cpp
++++ b/support/netplay/member.cpp
+@@ -184,6 +184,12 @@ void member_set_on(bool on)
+ 	enabled = on;
+ }
+ 
++bool member_wanted()
++{
++	std::lock_guard<std::mutex> g(mu);
++	return enabled && !key_path.empty();
++}
++
+ void member_forget(const std::string &ticket)
+ {
+ 	std::lock_guard<std::mutex> g(mu);
+diff --git a/support/netplay/member.h b/support/netplay/member.h
+index 38853ce..ecc3c63 100644
+--- a/support/netplay/member.h
++++ b/support/netplay/member.h
+@@ -36,6 +36,8 @@ struct MemberLogin
+ void member_set_path(const std::string &path);
+ // member_set_on: netplay.ini member= (off: no card, names as before).
+ void member_set_on(bool on);
++// member_wanted: member=on and the key's place set (Main): a login may come.
++bool member_wanted();
+ 
+ // member_start: the login thread for this server (Main: at core load, with
+ // netplay.ini's server); say gets the server's answer for the OSD, once
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 9436604..b1e53b6 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -234,6 +234,15 @@ int BsxNet::get(const std::string &path, std::string *body)
+ 
+ void BsxNet::run()
+ {
++	// the member card's ticket before the first request: after a core load the
++	// login runs anew, and a request without it got the name with a "~" from
++	// the server, a second player in town for a while (2026-11-25)
++	if (member_wanted())
++	{
++		MemberServer ms;
++		ms.host = host; ms.port = port; ms.key = key; ms.name = name;
++		member_ticket(ms, [this] { return stopping(); });
++	}
+ 	int last = 0;   // the last outcome logged: 200/304 ok, else the failure
+ 	auto next_poll = std::chrono::steady_clock::now();
+ 	auto next_live = next_poll;
+-- 
+2.43.0
+

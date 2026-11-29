@@ -1,0 +1,40 @@
+From ef2a2ad9a1ce1dfc03799773a04af4e540cdecaf Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 19:19:19 +0100
+Subject: [PATCH 5/5] nes_sim: the internal RAM's place in the SDRAM from the
+ write while the bus shows it (0x380000), for --watch
+---
+ sim/core/nes_sim.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/sim/core/nes_sim.cpp b/sim/core/nes_sim.cpp
+index 4a452ee..de83718 100644
+--- a/sim/core/nes_sim.cpp
++++ b/sim/core/nes_sim.cpp
+@@ -124,6 +124,7 @@ int main(int argc, char **argv)
+ 		t->w_cfg_we = 0;
+ 	}
+ 	long ram_base = -1;            // where the 2 kB internal RAM is in the SDRAM (seen on the first CPU write to it)
++
+ 	unsigned watch_checks = 0, watch_fails = 0, watch_changes = 0;
+ 	std::vector<unsigned> last_count(8, 0);
+ 
+@@ -143,9 +144,14 @@ int main(int argc, char **argv)
+ 		if (w && (!prev_w || a != prev_a)) {
+ 			uint8_t v = t->bus_dout;
+ 			if (a < 0x2000) ram[a & 0x7FF] = v;
+-			if (a < 0x2000 && ram_base < 0 && t->cpu_write) ram_base = (long)(t->cpu_addr & 0x1FFF800);
+ 			if (a >= wlo && a <= whi) printf("frame %d write %04X = %02X\n", frame, a, v);
+ 		}
++		// where the internal RAM is in the SDRAM: the cpumem write while the bus
++		// still shows the CPU's write to $0000-$1FFF
++		if (ram_base < 0 && t->cpu_write && a < 0x2000) {
++			ram_base = (long)(t->cpu_addr & 0x1FFFFFF) - (long)(a & 0x7FF);
++			printf("internal RAM at SDRAM %06lX\n", ram_base);
++		}
+ 		prev_w = w;
+ 		prev_a = a;
+ 		int line = t->scanline, cyc = t->cycle;
+-- 
+2.43.0
+

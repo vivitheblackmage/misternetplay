@@ -1,7 +1,7 @@
 From 060443a1de3ef69e880cd069d2faab5c06af6fcf Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Wed, 4 Nov 2026 16:25:09 +0100
-Subject: [PATCH 16/42] netplay: SNES allows every Initial WRAM/ARAM pattern
+Subject: [PATCH 016/106] netplay: SNES allows every Initial WRAM/ARAM pattern
  (each is fixed)
 ---
  support/netplay/netplay_proto.cpp     | 7 +++----

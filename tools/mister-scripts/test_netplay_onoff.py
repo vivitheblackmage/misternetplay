@@ -232,5 +232,56 @@ rc, out = run(fat, "netplay_on.sh", BASE + "/db.json.zip")
 check("on: update, good MiSTer_offline -> kept, nothing fetched",
       rc == 0 and get(fat, "MiSTer_offline") == USER and get(fat, "MiSTer") == NP_NEW and Srv.hits == [], out)
 
+# netplay_on.sh and the cores (SPEC.md 1.1): an update from v0.7 to the
+# _Netplay/_Cores layout
+fat = tree(mister=NP_NEW, offline=USER, online=NP_NEW)
+MGL = '<mistergamedescription>\n\t<rbf>%s</rbf>\n\t<file delay="0" type="s" index="2" path="media/doom.vhd"/>\n</mistergamedescription>\n'
+files = {
+    "_Netplay/_Cores/NES_netplay_20261201.rbf": "new",      # the release's
+    "_Netplay/NES_netplay_20261121.rbf": "v0.7",
+    "_Netplay/NES_netplay_20261101.rbf": "older",
+    "_Console/NES_netplay.rbf": "v0.6",
+    "_Netplay/SNES_netplay_20261122.rbf": "v0.7 only",      # none in _Cores: moved there
+    "_Netplay/SNES_netplay_20261105.rbf": "older",
+    "_Netplay/SNES_satellaview.rbf": "a test core",
+    "_Netplay/_Cores/ao486_netplay_20261201.rbf": "new",
+    "_Netplay/_DOS Games/Doom.mgl": MGL % "_Netplay/ao486_netplay",
+    "_Netplay/_DOS Games/Mine.mgl": MGL % "_Computer/ao486",
+    "_Console/SNES.rbf": "the normal core",
+}
+for name, text in files.items():
+    os.makedirs(os.path.dirname(os.path.join(fat, name)), exist_ok=True)
+    with open(os.path.join(fat, name), "w") as f:
+        f.write(text)
+rc, out = run(fat, "netplay_on.sh", DOWN)
+left = sorted(os.path.relpath(os.path.join(r, f), fat) for r, _, fs in os.walk(fat)
+              for f in fs if f.endswith(".rbf"))
+check("on: cores to _Netplay/_Cores, the old ones gone, the rest kept",
+      rc == 0 and left == ["_Console/SNES.rbf", "_Netplay/SNES_satellaview.rbf",
+                           "_Netplay/_Cores/NES_netplay_20261201.rbf", "_Netplay/_Cores/SNES_netplay_20261122.rbf",
+                           "_Netplay/_Cores/ao486_netplay_20261201.rbf"], out + str(left))
+check("on: the moved core is the same file", get(fat, "_Netplay/_Cores/SNES_netplay_20261122.rbf") == b"v0.7 only")
+check("on: our DOS shortcut points at _Netplay/_Cores, the user's own untouched",
+      get(fat, "_Netplay/_DOS Games/Doom.mgl") == (MGL % "_Netplay/_Cores/ao486_netplay").encode()
+      and get(fat, "_Netplay/_DOS Games/Mine.mgl") == (MGL % "_Computer/ao486").encode(), out)
+rc, out2 = run(fat, "netplay_on.sh", DOWN)
+check("on: again changes nothing", rc == 0 and "Removed" not in out2 and "Moved" not in out2 and "Pointed" not in out2, out2)
+
+# netplay.ini (SPEC.md 1.1): the release has netplay.ini.example, so copying it
+# never replaces the player's netplay.ini; netplay_on makes one from it only
+# when there is none
+EX, MINE = "[netplay]\nserver=\nkey=\n", "[netplay]\nserver=np.example.org:7845\nkey=mine\n"
+fat = tree(mister=USER, online=NP_NEW)
+with open(os.path.join(fat, "netplay.ini.example"), "w") as f:
+    f.write(EX)
+rc, out = run(fat, "netplay_on.sh", DOWN)
+check("on: no netplay.ini -> made from netplay.ini.example", rc == 0 and get(fat, "netplay.ini") == EX.encode(), out)
+fat = tree(mister=NP_OLD, offline=USER, online=NP_NEW)
+for n, t in (("netplay.ini.example", EX), ("netplay.ini", MINE)):
+    with open(os.path.join(fat, n), "w") as f:
+        f.write(t)
+rc, out = run(fat, "netplay_on.sh", DOWN)
+check("on: the player's netplay.ini kept", rc == 0 and get(fat, "netplay.ini") == MINE.encode() and "Made" not in out, out)
+
 print("ALL PASS" if not fails else "%d FAILED: %s" % (len(fails), ", ".join(fails)))
 sys.exit(1 if fails else 0)

@@ -1,0 +1,130 @@
+From a9b447bb3b0ea060e96022d1df743c0b6a1daabd Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 24 Nov 2026 06:15:14 +0100
+Subject: [PATCH 082/106] Netplay: on a closed server, 'members only' is said
+ only when it lasts 10 s (the first REG can go before the card's login, and
+ while it logs in again), and a host's OK after an ERR during the session says
+ nothing; T3: the server runs use BSX_SERVER when given, and a closed server
+ (NP_MEMBERS=required) where both play with their cards (skipped against a
+ server without them)
+---
+ support/netplay/netplay.cpp          | 12 +++++++++++-
+ support/netplay/test/Makefile        |  3 ++-
+ support/netplay/test/run_udp_test.sh | 19 ++++++++++++++++++-
+ 3 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 666a37e..2161e4b 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -556,6 +556,7 @@ private:
+ 			// a carded REG's OK says whether the ticket was good: "login" when
+ 			// the server started anew or a day went by; the lobby thread logs
+ 			// in again, and the REG goes without the ticket until then
++			t_closed_ = 0;
+ 			if (k >= 5 && f[4] == "login")
+ 			{
+ 				member_forget(reg_ticket_);
+@@ -577,7 +578,8 @@ private:
+ 			}
+ 			if (registered_) return;
+ 			registered_ = true;
+-			if (host_) notice("Netplay: room open on the server");
++			// (again after an ERR during the session: nothing to tell)
++			if (host_ && !session_rx_) notice("Netplay: room open on the server");
+ 		}
+ 		else if (k >= 3 && f[0] == "ROOM" && switch_)
+ 		{
+@@ -608,6 +610,13 @@ private:
+ 				member_forget(reg_ticket_);
+ 				build_reg();
+ 			}
++			else if (!f[1].compare(0, 12, "members only") && (!t_closed_ || now_ms() - t_closed_ < 10000))
++			{
++				// a closed server, and the REG went without a ticket: the card may
++				// be logging in (at core load, or again after "login"); said only
++				// when it lasts (a MiSTer without a card, or one turned away)
++				if (!t_closed_) t_closed_ = now_ms();
++			}
+ 			else
+ 			{
+ 				snprintf(text, sizeof(text), "Netplay: server: %.70s", f[1].c_str());
+@@ -678,6 +687,7 @@ private:
+ 	char name_[17] = {}, local_[32] = {}, core_[16] = {}, game_[200] = {};
+ 	std::string md5_;
+ 	bool session_rx_ = false;              // a session packet arrived: the pairing is settled
++	uint64_t t_closed_ = 0;                // the first "ERR members only" since the last OK (0: none)
+ 
+ 	bool direct_wanted_ = true, have_cand_ = false, direct_ok_ = false;
+ 	sockaddr_in cand_[2] {}, direct_ {};
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 5765ce3..34338a8 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -44,12 +44,13 @@ test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_fee
+ 	NP_SYSTEM=ao486 NP_OSD=1 ./run_udp_test.sh
+ 	NP_SYSTEM=ao486 NP_OSD=1 NP_AO486_NET_OFF=1 ./run_udp_test.sh
+ 	NP_SYSTEM=ao486 NP_OSD=1 NP_AO486_REPAIR=join ./run_udp_test.sh
+-	@srv=../../../../server/build/netplay-server-linux-amd64; \
++	@srv=$(BSX_SERVER); \
+ 	if [ -x $$srv ]; then srv=$$(cd $$(dirname $$srv) && pwd)/$$(basename $$srv); \
+ 	  NP_SERVER_BIN=$$srv ./run_udp_test.sh && \
+ 	  NP_SERVER_BIN=$$srv NP_DIRECT=no ./run_udp_test.sh && \
+ 	  NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 ./run_udp_test.sh && \
+ 	  NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh && \
++	  NP_SERVER_BIN=$$srv NP_MEMBERS=required ./run_udp_test.sh && \
+ 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv ./run_udp_test.sh && \
+ 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 ./run_udp_test.sh && \
+ 	  NP_SYSTEM=snes NP_SERVER_BIN=$$srv NP_SAV=1 ./run_udp_test.sh && \
+diff --git a/support/netplay/test/run_udp_test.sh b/support/netplay/test/run_udp_test.sh
+index efbb734..2920bad 100755
+--- a/support/netplay/test/run_udp_test.sh
++++ b/support/netplay/test/run_udp_test.sh
+@@ -23,11 +23,24 @@ if [ -n "${NP_SERVER_BIN:-}" ]; then
+ 	"$bin" makerom "$tmp/srv/roms/$sysdir/game.$ext"
+ 	[ -n "${NP_TWO:-}" ] && "$bin" makerom "$tmp/srv/roms/$sysdir/game2.$ext" 1
+ 	printf 'port=47846\nkey=testkey\nroms=roms\n' > "$tmp/srv/netplay-server.ini"
++	# NP_MEMBERS=required: a closed server (SPEC.md 7, Members): both sides play
++	# with their member cards, and neither shows "members only" while its card
++	# logs in (the first REG can go before the ticket)
++	[ -n "${NP_MEMBERS:-}" ] && printf 'members=%s\n' "$NP_MEMBERS" >> "$tmp/srv/netplay-server.ini"
+ 	"$NP_SERVER_BIN" -config "$tmp/srv/netplay-server.ini" > "$tmp/server.log" 2>&1 &
+ 	sp=$!
+ 	trap 'kill $sp 2>/dev/null' EXIT
+ 	sleep 0.5
+ 	export NP_SERVER=127.0.0.1:47846 NP_KEY=testkey
++	# a server from before member cards (2026-11-23) has no features line (its
++	# last line at the start, "MiSTer netplay.ini:", comes after it)
++	if [ -n "${NP_MEMBERS:-}" ]; then
++		for i in $(seq 50); do grep -q "MiSTer netplay.ini:" "$tmp/server.log" && break; sleep 0.1; done
++	fi
++	if [ -n "${NP_MEMBERS:-}" ] && ! grep -qE "features: netplay, (.*, )?members" "$tmp/server.log"; then
++		echo "SKIP udp (server members=$NP_MEMBERS): $NP_SERVER_BIN has no member cards"
++		exit 0
++	fi
+ fi
+ 
+ "$bin" host "$tmp/host" "$frames" > "$tmp/host.log" 2>&1 &
+@@ -61,7 +74,7 @@ echo "host: $h"
+ echo "join: $j"
+ hd=${h##*digest=}; jd=${j##*digest=}
+ repair_what="turns Netplay off and on"; [ -n "${NP_AO486_RELOAD:-}" ] && repair_what="loads the core again"
+-label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_AO486_NET_OFF:+ (Network Off at the start)}${NP_AO486_PLAYERS:+ ($NP_AO486_PLAYERS players)}${NP_TWO:+ (two games)}${NP_NEO_RAN:+ (host played first: core reload)}${NP_NEO_SPLIT_JOIN:+ (the join has the program in two files)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}${NP_GBA_RELOAD:+ ($NP_GBA_RELOAD loads the game again)}${NP_AO486_REPAIR:+ ($NP_AO486_REPAIR $repair_what)}"
++label="udp${NP_SYSTEM:+ $NP_SYSTEM}${NP_AO486_NET_OFF:+ (Network Off at the start)}${NP_AO486_PLAYERS:+ ($NP_AO486_PLAYERS players)}${NP_TWO:+ (two games)}${NP_NEO_RAN:+ (host played first: core reload)}${NP_NEO_SPLIT_JOIN:+ (the join has the program in two files)}${NP_OSD:+ (OSD mode${NP_OSD_STEPS:+, stepping})}${NP_SERVER_BIN:+ (server${NP_MEMBERS:+ members=$NP_MEMBERS}${NP_MENU:+, room from the menu}${NP_INCORE:+, Join room in the core}${NP_DECOY:+, two rooms}${NP_AUTOJOIN:+, Join same game}${NP_DIRECT:+, direct=$NP_DIRECT}${NP_SAV:+, .sav})}${NP_GBA_RELOAD:+ ($NP_GBA_RELOAD loads the game again)}${NP_AO486_REPAIR:+ ($NP_AO486_REPAIR $repair_what)}"
+ ok=0
+ [ $hr -eq 0 ] && [ $jr -eq 0 ] && [ $tr -eq 0 ] && [ -n "$hd" ] && [ "$hd" = "$jd" ] && ok=1
+ # GBA wireless adapter: both linked (and through the server: with the other's name)
+@@ -108,6 +121,10 @@ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ] && [ "${NP_SYSTEM:-}" != gba ] &
+ 			grep -q "playing with .*direct" "$tmp/$side.log" || { echo "$side: no direct connection"; ok=0; }
+ 		fi
+ 	done
++	if [ -n "${NP_MEMBERS:-}" ]; then
++		[ "$(grep -c "is a new member" "$tmp/server.log")" = 2 ] || { echo "server: not two new member cards"; ok=0; }
++		grep -q "members only" "$tmp/host.log" "$tmp/join.log" && { echo "members only shown while a card logged in"; ok=0; }
++	fi
+ 	grep -q "playing with Joinor" "$tmp/host.log" || { echo "host: name of join missing"; ok=0; }
+ 	grep -q "playing with Par..Host" "$tmp/join.log" || { echo "join: name of host missing"; ok=0; }
+ 	if [ -z "${NP_AUTOJOIN:-}" ]; then
+-- 
+2.43.0
+

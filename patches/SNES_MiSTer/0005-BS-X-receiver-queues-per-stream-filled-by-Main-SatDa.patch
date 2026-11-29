@@ -1,0 +1,1022 @@
+From c7c364062156a6b3adf9696cb9a6531282af49dc Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 01:55:00 +0100
+Subject: [PATCH 05/14] BS-X receiver: queues per stream filled by Main
+ (SatData), sim with the BS-X mapper
+---
+ SNES.sv                 |  56 ++++++++-
+ rtl/chip/BSX/BSXMap.vhd |  29 ++++-
+ rtl/chip/BSX/BSX_BS.vhd | 256 +++++++++++++++++++++++++++++++++++++---
+ rtl/hps_ext.v           |  28 ++++-
+ rtl/main.v              |  34 +++++-
+ sim/Makefile            |  14 ++-
+ sim/bsx_satdata.py      |  46 ++++++++
+ sim/sim_top.sv          |  29 ++++-
+ sim/snes_sim.cpp        | 105 ++++++++++++++++
+ 9 files changed, 566 insertions(+), 31 deletions(-)
+ create mode 100644 sim/bsx_satdata.py
+
+diff --git a/SNES.sv b/SNES.sv
+index 9e3e634..c6cb84b 100644
+--- a/SNES.sv
++++ b/SNES.sv
+@@ -278,6 +278,13 @@ wire [15:0] ioctl_dout;
+ wire        ioctl_wr;
+ wire  [7:0] ioctl_index;
+ 
++// Satellaview receiver (BSX_BS.vhd): its state for Main, and Main's frames (feed below)
++wire        bsx_feed_en;
++wire [13:0] bsx_ch1, bsx_ch2;
++wire  [7:0] bsx_gen1, bsx_gen2, bsx_free1, bsx_free2;
++reg         bsx_sof, bsx_wr, bsx_stream, bsx_hi_pending;
++reg   [7:0] bsx_gen, bsx_data, bsx_hi;
++
+ wire [12:0] joy0,joy1,joy2,joy3,joy4;
+ wire [24:0] ps2_mouse;
+ wire [10:0] ps2_key;
+@@ -592,6 +599,18 @@ main main
+ 	.SNI_JOY(SNI_JOY),
+ 
+ 	.EXT_RTC(RTC),
++	.BSX_FEED_EN(bsx_feed_en),
++	.BSX_FEED_SOF(bsx_sof),
++	.BSX_FEED_STREAM(bsx_stream),
++	.BSX_FEED_GEN(bsx_gen),
++	.BSX_FEED_WR(bsx_wr),
++	.BSX_FEED_DATA(bsx_data),
++	.BSX_CH1(bsx_ch1),
++	.BSX_GEN1(bsx_gen1),
++	.BSX_FREE1(bsx_free1),
++	.BSX_CH2(bsx_ch2),
++	.BSX_GEN2(bsx_gen2),
++	.BSX_FREE2(bsx_free2),
+ 
+ 	.GG_EN(status[24] & ~np_active),
+ 	.GG_CODE(gg_code),
+@@ -1397,9 +1416,44 @@ hps_ext hps_ext
+ 	.msu_audio_sector(msu_audio_sector),
+ 	.msu_audio_download(msu_audio_download),
+ 
+-	.msu_data_base(msu_data_base)
++	.msu_data_base(msu_data_base),
++
++	.bsx_feed_en(bsx_feed_en),
++	.bsx_ch1(bsx_ch1),
++	.bsx_gen1(bsx_gen1),
++	.bsx_free1(bsx_free1),
++	.bsx_ch2(bsx_ch2),
++	.bsx_gen2(bsx_gen2),
++	.bsx_free2(bsx_free2)
+ );
+ 
++// Satellaview: Main writes frames for the receiver's queues as downloads with
++// index 5, during play and without a reset (as the MSU audio): word 0 is
++// {generation, 7'd0, stream}, then the frames' bytes, low byte first.
++wire        bsx_download = ioctl_download & (ioctl_index == 8'h05);
++always @(posedge clk_sys) begin
++	bsx_sof <= 0;
++	bsx_wr <= 0;
++	if (bsx_hi_pending) begin
++		bsx_wr <= 1;
++		bsx_data <= bsx_hi;
++		bsx_hi_pending <= 0;
++	end
++	if (bsx_download & ioctl_wr) begin
++		if (ioctl_addr == 0) begin
++			bsx_stream <= ioctl_dout[0];
++			bsx_gen <= ioctl_dout[15:8];
++			bsx_sof <= 1;
++		end
++		else begin
++			bsx_wr <= 1;
++			bsx_data <= ioctl_dout[7:0];
++			bsx_hi <= ioctl_dout[15:8];
++			bsx_hi_pending <= 1;
++		end
++	end
++end
++
+ wire        msu_track_mounting;
+ wire        msu_track_missing;
+ wire [15:0] msu_track_num;
+diff --git a/rtl/chip/BSX/BSXMap.vhd b/rtl/chip/BSX/BSXMap.vhd
+index 45f3bab..9957240 100644
+--- a/rtl/chip/BSX/BSXMap.vhd
++++ b/rtl/chip/BSX/BSXMap.vhd
+@@ -48,6 +48,20 @@ entity BSXMap is
+ 
+ 		EXT_RTC     : in std_logic_vector(64 downto 0);
+ 
++		-- the receiver's queues, filled by Main (BSX_BS.vhd)
++		BS_FEED_EN		: in std_logic := '0';
++		BS_FEED_SOF		: in std_logic := '0';
++		BS_FEED_STREAM	: in std_logic := '0';
++		BS_FEED_GEN		: in std_logic_vector(7 downto 0) := (others => '0');
++		BS_FEED_WR		: in std_logic := '0';
++		BS_FEED_DATA	: in std_logic_vector(7 downto 0) := (others => '0');
++		BS_CH1			: out std_logic_vector(13 downto 0);
++		BS_GEN1			: out std_logic_vector(7 downto 0);
++		BS_FREE1			: out std_logic_vector(7 downto 0);
++		BS_CH2			: out std_logic_vector(13 downto 0);
++		BS_GEN2			: out std_logic_vector(7 downto 0);
++		BS_FREE2			: out std_logic_vector(7 downto 0);
++
+ 		MAP_ACTIVE  : out std_logic;
+ 		MAP_CTRL		: in std_logic_vector(7 downto 0);
+ 		ROM_MASK		: in std_logic_vector(23 downto 0);
+@@ -115,7 +129,20 @@ begin
+ 		WR_N			=> PAWR_N,
+ 		SYSCLKF_CE	=> SYSCLKF_CE,
+ 		
+-		EXT_RTC		=> EXT_RTC
++		EXT_RTC		=> EXT_RTC,
++
++		FEED_EN		=> BS_FEED_EN,
++		FEED_SOF		=> BS_FEED_SOF,
++		FEED_STREAM	=> BS_FEED_STREAM,
++		FEED_GEN		=> BS_FEED_GEN,
++		FEED_WR		=> BS_FEED_WR,
++		FEED_DATA	=> BS_FEED_DATA,
++		CH1_OUT		=> BS_CH1,
++		GEN1_OUT		=> BS_GEN1,
++		FREE1_OUT	=> BS_FREE1,
++		CH2_OUT		=> BS_CH2,
++		GEN2_OUT		=> BS_GEN2,
++		FREE2_OUT	=> BS_FREE2
+ 	);
+ 	
+ 	MCC : entity work.MCC
+diff --git a/rtl/chip/BSX/BSX_BS.vhd b/rtl/chip/BSX/BSX_BS.vhd
+index a35a897..b940bf7 100644
+--- a/rtl/chip/BSX/BSX_BS.vhd
++++ b/rtl/chip/BSX/BSX_BS.vhd
+@@ -4,6 +4,19 @@ library STD;
+ use IEEE.NUMERIC_STD.ALL;
+ library work;
+ 
++-- Satellaview receiver ($2188-$219A).
++--
++-- FEED_EN = 0: as upstream, a small built-in broadcast (bsx121-124.mif) on
++-- channels 0x121-0x124 and the time on channel 0.
++-- FEED_EN = 1 (Main has a broadcast: SatData files or the server): every
++-- channel except 0 is served from a queue per stream that Main fills. A
++-- queue entry is one frame: the status byte (0x10 first frame of a packet,
++-- 0x80 last, as Snes9x) and 22 data bytes. Main writes frames with FEED_SOF
++-- (stream, generation) followed by FEED_WR bytes; writing the channel
++-- ($2189/$218F) empties that stream's queue and counts its generation up, so
++-- frames Main sent for the old channel are dropped. Channel 0 stays the time.
++-- $218A/$2190 is the number of frames whose status has not been read (at most
++-- 127); an empty queue reads 0, which the BIOS treats as weak reception.
+ entity BS is
+ 	port(
+ 		CLK			: in std_logic;
+@@ -17,7 +30,21 @@ entity BS is
+ 		WR_N			: in std_logic;
+ 		SYSCLKF_CE	: in std_logic;
+ 
+-		EXT_RTC     : in std_logic_vector(64 downto 0)
++		EXT_RTC     : in std_logic_vector(64 downto 0);
++
++		FEED_EN		: in std_logic := '0';
++		FEED_SOF		: in std_logic := '0';
++		FEED_STREAM	: in std_logic := '0';
++		FEED_GEN		: in std_logic_vector(7 downto 0) := (others => '0');
++		FEED_WR		: in std_logic := '0';
++		FEED_DATA	: in std_logic_vector(7 downto 0) := (others => '0');
++
++		CH1_OUT		: out std_logic_vector(13 downto 0);
++		GEN1_OUT		: out std_logic_vector(7 downto 0);
++		FREE1_OUT	: out std_logic_vector(7 downto 0);
++		CH2_OUT		: out std_logic_vector(13 downto 0);
++		GEN2_OUT		: out std_logic_vector(7 downto 0);
++		FREE2_OUT	: out std_logic_vector(7 downto 0)
+ 	);
+ end BS;
+ 
+@@ -39,6 +66,12 @@ architecture rtl of BS is
+ 		OFFS			: unsigned(9 downto 0);
+ 		STATUS_REQ	: std_logic;
+ 		DATA_REQ		: std_logic;
++		-- the queue (FEED_EN = 1): frame counters mod 256, 128 slots of 32 bytes
++		GEN			: unsigned(7 downto 0);
++		WR				: unsigned(7 downto 0);	-- frames written by Main
++		ST				: unsigned(7 downto 0);	-- frames whose status byte was read
++		DT				: unsigned(7 downto 0);	-- frame the data bytes are read from
++		DT_BYTE		: unsigned(4 downto 0);	-- next data byte in it, 0-21
+ 	end record;
+ 	signal STREAM1: Stream_r;
+ 	signal STREAM2: Stream_r;
+@@ -62,6 +95,18 @@ architecture rtl of BS is
+ 	signal STREAM2_DATA_ADDR : std_logic_vector(9 downto 0);
+ 	signal STREAM1_DATA_Q : std_logic_vector(7 downto 0);
+ 	signal STREAM2_DATA_Q : std_logic_vector(7 downto 0);
++
++	-- the queues
++	signal Q1_RADDR, Q2_RADDR, Q_WADDR : std_logic_vector(11 downto 0);
++	signal Q1_Q, Q2_Q : std_logic_vector(7 downto 0);
++	signal Q1_WE, Q2_WE : std_logic;
++	signal F_STREAM	: std_logic;
++	signal F_ACCEPT	: std_logic;		-- this batch's generation is the stream's
++	signal F_DROP		: std_logic;		-- the queue was full when this frame began
++	signal F_BYTE		: unsigned(4 downto 0);
++	signal F_SLOT		: unsigned(6 downto 0);
++	signal STREAM1_FEED, STREAM2_FEED : std_logic;	-- this stream reads the queue
++	signal USED1, USED2 : unsigned(7 downto 0);
+ 	
+ 	signal CONV_SEC : std_logic_vector(7 downto 0);
+ 	signal CONV_MIN : std_logic_vector(7 downto 0);
+@@ -97,6 +142,15 @@ architecture rtl of BS is
+ 	x"1E",--11
+ 	x"1F"	--12
+ 	);
++
++	-- frames in use: the larger lag of the status and the data reader
++	function used_of(s : Stream_r) return unsigned is
++		variable ls, ld : unsigned(7 downto 0);
++	begin
++		ls := s.WR - s.ST;
++		ld := s.WR - s.DT;
++		if ls > ld then return ls; else return ld; end if;
++	end function;
+ 	
+ begin
+ 	
+@@ -110,10 +164,52 @@ begin
+ 		q_a			=> STREAM1_DATA_Q,
+ 		q_b			=> STREAM2_DATA_Q
+ 	);
++
++	STREAM1_FEED <= '1' when FEED_EN = '1' and STREAM1.CHANNEL /= "00"&x"000" else '0';
++	STREAM2_FEED <= '1' when FEED_EN = '1' and STREAM2.CHANNEL /= "00"&x"000" else '0';
++	USED1 <= used_of(STREAM1);
++	USED2 <= used_of(STREAM2);
++
++	-- read port: the status byte of frame ST while $218B/$2191 is addressed,
++	-- otherwise data byte DT_BYTE of frame DT (byte 0 of a slot is the status)
++	Q1_RADDR <= std_logic_vector(STREAM1.ST(6 downto 0)) & "00000" when A = x"8B" else
++	            std_logic_vector(STREAM1.DT(6 downto 0) & (STREAM1.DT_BYTE + 1));
++	Q2_RADDR <= std_logic_vector(STREAM2.ST(6 downto 0)) & "00000" when A = x"91" else
++	            std_logic_vector(STREAM2.DT(6 downto 0) & (STREAM2.DT_BYTE + 1));
++	Q_WADDR  <= std_logic_vector(F_SLOT & F_BYTE);
++	Q1_WE <= FEED_WR and F_ACCEPT and not F_DROP and not F_STREAM;
++	Q2_WE <= FEED_WR and F_ACCEPT and not F_DROP and F_STREAM;
++
++	Q1 : entity work.dpram generic map(12, 8)
++	port map(
++		clock			=> CLK,
++		address_a	=> Q1_RADDR,
++		q_a			=> Q1_Q,
++		address_b	=> Q_WADDR,
++		data_b		=> FEED_DATA,
++		wren_b		=> Q1_WE
++	);
++	Q2 : entity work.dpram generic map(12, 8)
++	port map(
++		clock			=> CLK,
++		address_a	=> Q2_RADDR,
++		q_a			=> Q2_Q,
++		address_b	=> Q_WADDR,
++		data_b		=> FEED_DATA,
++		wren_b		=> Q2_WE
++	);
++
++	CH1_OUT   <= STREAM1.CHANNEL;
++	GEN1_OUT  <= std_logic_vector(STREAM1.GEN);
++	FREE1_OUT <= std_logic_vector(to_unsigned(128, 8) - USED1);
++	CH2_OUT   <= STREAM2.CHANNEL;
++	GEN2_OUT  <= std_logic_vector(STREAM2.GEN);
++	FREE2_OUT <= std_logic_vector(to_unsigned(128, 8) - USED2);
+ 	
+ 	process( RST_N, CLK)
+ 		variable NEW_STREAM1_CHANNEL		: std_logic_vector(13 downto 0);
+ 		variable NEW_STREAM2_CHANNEL		: std_logic_vector(13 downto 0);
++		variable D : unsigned(7 downto 0);
+ 	begin
+ 		if RST_N = '0' then
+ 			R14 <= (others => '0');
+@@ -124,7 +220,60 @@ begin
+ 			R1A <= x"10";
+ 			STREAM1_STATUS_UPDATE <= '0';
+ 			STREAM2_STATUS_UPDATE <= '0';
++			STREAM1.CHANNEL <= (others => '0');
++			STREAM2.CHANNEL <= (others => '0');
++			STREAM1.GEN <= (others => '0');
++			STREAM2.GEN <= (others => '0');
++			STREAM1.WR <= (others => '0'); STREAM1.ST <= (others => '0'); STREAM1.DT <= (others => '0'); STREAM1.DT_BYTE <= (others => '0');
++			STREAM2.WR <= (others => '0'); STREAM2.ST <= (others => '0'); STREAM2.DT <= (others => '0'); STREAM2.DT_BYTE <= (others => '0');
++			F_STREAM <= '0';
++			F_ACCEPT <= '0';
++			F_DROP <= '0';
++			F_BYTE <= (others => '0');
++			F_SLOT <= (others => '0');
+ 		elsif rising_edge(CLK) then
++			-- Main's frames (FEED_EN may change at any time; the writes do not depend on ENABLE)
++			if FEED_SOF = '1' then
++				F_STREAM <= FEED_STREAM;
++				F_BYTE <= (others => '0');
++				if FEED_STREAM = '0' then
++					F_SLOT <= STREAM1.WR(6 downto 0);
++					if unsigned(FEED_GEN) = STREAM1.GEN and STREAM1.CHANNEL /= "00"&x"000" then F_ACCEPT <= '1'; else F_ACCEPT <= '0'; end if;
++					if USED1 >= 128 then F_DROP <= '1'; else F_DROP <= '0'; end if;
++				else
++					F_SLOT <= STREAM2.WR(6 downto 0);
++					if unsigned(FEED_GEN) = STREAM2.GEN and STREAM2.CHANNEL /= "00"&x"000" then F_ACCEPT <= '1'; else F_ACCEPT <= '0'; end if;
++					if USED2 >= 128 then F_DROP <= '1'; else F_DROP <= '0'; end if;
++				end if;
++			elsif FEED_WR = '1' then
++				if F_BYTE = 22 then
++					-- the frame is complete
++					F_BYTE <= (others => '0');
++					if F_ACCEPT = '1' and F_DROP = '0' then
++						if F_STREAM = '0' then
++							STREAM1.WR <= STREAM1.WR + 1;
++							F_SLOT <= STREAM1.WR(6 downto 0) + 1;
++							if USED1 >= 127 then F_DROP <= '1'; end if;
++						else
++							STREAM2.WR <= STREAM2.WR + 1;
++							F_SLOT <= STREAM2.WR(6 downto 0) + 1;
++							if USED2 >= 127 then F_DROP <= '1'; end if;
++						end if;
++					elsif F_ACCEPT = '1' then
++						-- the next frame may fit again
++						if F_STREAM = '0' then
++							if USED1 < 128 then F_DROP <= '0'; end if;
++							F_SLOT <= STREAM1.WR(6 downto 0);
++						else
++							if USED2 < 128 then F_DROP <= '0'; end if;
++							F_SLOT <= STREAM2.WR(6 downto 0);
++						end if;
++					end if;
++				else
++					F_BYTE <= F_BYTE + 1;
++				end if;
++			end if;
++
+ 			if ENABLE = '1' then
+ 				if WR_N = '0' and SYSCLKF_CE = '1' then
+ 					case A is
+@@ -133,6 +282,10 @@ begin
+ 						when x"89" => 
+ 							STREAM1.CHANNEL(13 downto 8) <= DI(5 downto 0); 
+ 							NEW_STREAM1_CHANNEL := DI(5 downto 0) & STREAM1.CHANNEL(7 downto 0);
++							-- a new channel: the queue starts empty, Main's frames for the old one are dropped
++							STREAM1.GEN <= STREAM1.GEN + 1;
++							STREAM1.WR <= (others => '0'); STREAM1.ST <= (others => '0'); STREAM1.DT <= (others => '0'); STREAM1.DT_BYTE <= (others => '0');
++							if FEED_SOF = '0' and F_STREAM = '0' then F_ACCEPT <= '0'; end if;
+ 							if NEW_STREAM1_CHANNEL = "00"&x"000" then
+ 								STREAM1.OFFS <= (others => '0');
+ 								STREAM1.SIZE <= x"01";
+@@ -140,7 +293,7 @@ begin
+ 								STREAM1.QSTATUS <= x"90";
+ 								STREAM1.STATUS(4) <= '1';
+ 								STREAM1.STATUS(7) <= '1';
+-							elsif NEW_STREAM1_CHANNEL >= "00"&x"121" and NEW_STREAM1_CHANNEL <= "00"&x"124" then
++							elsif FEED_EN = '0' and NEW_STREAM1_CHANNEL >= "00"&x"121" and NEW_STREAM1_CHANNEL <= "00"&x"124" then
+ 								STREAM1.OFFS <= CHANNEL_LIST(to_integer(unsigned(NEW_STREAM1_CHANNEL(3 downto 0)))).OFFS(9 downto 0);
+ 								STREAM1.SIZE <= CHANNEL_LIST(to_integer(unsigned(NEW_STREAM1_CHANNEL(3 downto 0)))).SIZE;
+ 								STREAM1.QUEUE <= CHANNEL_LIST(to_integer(unsigned(NEW_STREAM1_CHANNEL(3 downto 0)))).SIZE;
+@@ -161,6 +314,9 @@ begin
+ 						when x"8F" => 
+ 							STREAM2.CHANNEL(13 downto 8) <= DI(5 downto 0); 
+ 							NEW_STREAM2_CHANNEL := DI(5 downto 0) & STREAM2.CHANNEL(7 downto 0);
++							STREAM2.GEN <= STREAM2.GEN + 1;
++							STREAM2.WR <= (others => '0'); STREAM2.ST <= (others => '0'); STREAM2.DT <= (others => '0'); STREAM2.DT_BYTE <= (others => '0');
++							if FEED_SOF = '0' and F_STREAM = '1' then F_ACCEPT <= '0'; end if;
+ 							if NEW_STREAM2_CHANNEL = "00"&x"000" then
+ 								STREAM2.OFFS <= (others => '0');
+ 								STREAM2.SIZE <= x"01";
+@@ -168,7 +324,7 @@ begin
+ 								STREAM2.QSTATUS <= x"90";
+ 								STREAM2.STATUS(4) <= '1';
+ 								STREAM2.STATUS(7) <= '1';
+-							elsif NEW_STREAM2_CHANNEL >= "00"&x"121" and NEW_STREAM2_CHANNEL <= "00"&x"124" then
++							elsif FEED_EN = '0' and NEW_STREAM2_CHANNEL >= "00"&x"121" and NEW_STREAM2_CHANNEL <= "00"&x"124" then
+ 								STREAM2.OFFS <= CHANNEL_LIST(to_integer(unsigned(NEW_STREAM2_CHANNEL(3 downto 0)))).OFFS(9 downto 0);
+ 								STREAM2.SIZE <= CHANNEL_LIST(to_integer(unsigned(NEW_STREAM2_CHANNEL(3 downto 0)))).SIZE;
+ 								STREAM2.QUEUE <= CHANNEL_LIST(to_integer(unsigned(NEW_STREAM2_CHANNEL(3 downto 0)))).SIZE;
+@@ -195,36 +351,87 @@ begin
+ 				elsif RD_N = '0' and SYSCLKF_CE = '1' then
+ 					case A is
+ 						when x"8A" =>
+-							if STREAM1.CHANNEL >= "00"&x"121" and STREAM1.CHANNEL <= "00"&x"124" then
+-								STREAM1.OFFS <= CHANNEL_LIST(to_integer(unsigned(STREAM1.CHANNEL(3 downto 0)))).OFFS(9 downto 0);
+-							else
+-								STREAM1.OFFS <= (others => '0');
++							if STREAM1_FEED = '0' then
++								if STREAM1.CHANNEL >= "00"&x"121" and STREAM1.CHANNEL <= "00"&x"124" then
++									STREAM1.OFFS <= CHANNEL_LIST(to_integer(unsigned(STREAM1.CHANNEL(3 downto 0)))).OFFS(9 downto 0);
++								else
++									STREAM1.OFFS <= (others => '0');
++								end if;
+ 							end if;
+ 						when x"8B" =>
+ 							if STREAM1.STATUS_REQ = '1' then
+-								STREAM1.QUEUE <= STREAM1.QUEUE - 1;
+-								STREAM1_STATUS_UPDATE <= '1';
++								if STREAM1_FEED = '1' then
++									if STREAM1.WR /= STREAM1.ST then
++										STREAM1.ST <= STREAM1.ST + 1;
++										STREAM1.STATUS <= STREAM1.STATUS or Q1_Q;
++										-- the data reader is behind this frame: it continues with it
++										D := STREAM1.ST - STREAM1.DT;
++										if D /= 0 and D <= 128 then
++											STREAM1.DT <= STREAM1.ST;
++											STREAM1.DT_BYTE <= (others => '0');
++										end if;
++									end if;
++								else
++									STREAM1.QUEUE <= STREAM1.QUEUE - 1;
++									STREAM1_STATUS_UPDATE <= '1';
++								end if;
+ 							end if;
+ 						when x"8C" => 
+ 							if STREAM1.DATA_REQ = '1' then
+-								STREAM1.OFFS <= STREAM1.OFFS + 1;
++								if STREAM1_FEED = '1' then
++									if STREAM1.WR /= STREAM1.DT then
++										if STREAM1.DT_BYTE = 21 then
++											STREAM1.DT_BYTE <= (others => '0');
++											STREAM1.DT <= STREAM1.DT + 1;
++										else
++											STREAM1.DT_BYTE <= STREAM1.DT_BYTE + 1;
++										end if;
++									end if;
++								else
++									STREAM1.OFFS <= STREAM1.OFFS + 1;
++								end if;
+ 							end if;
+ 						when x"8D" => 
+ 							STREAM1.STATUS <= (others => '0');
+ 						when x"90" =>
+-							if STREAM2.CHANNEL >= "00"&x"121" and STREAM2.CHANNEL <= "00"&x"124" then
+-								STREAM2.OFFS <= CHANNEL_LIST(to_integer(unsigned(STREAM2.CHANNEL(3 downto 0)))).OFFS(9 downto 0);
+-							else
+-								STREAM2.OFFS <= (others => '0');
++							if STREAM2_FEED = '0' then
++								if STREAM2.CHANNEL >= "00"&x"121" and STREAM2.CHANNEL <= "00"&x"124" then
++									STREAM2.OFFS <= CHANNEL_LIST(to_integer(unsigned(STREAM2.CHANNEL(3 downto 0)))).OFFS(9 downto 0);
++								else
++									STREAM2.OFFS <= (others => '0');
++								end if;
+ 							end if;
+ 						when x"91" =>
+ 							if STREAM2.STATUS_REQ = '1' then
+-								STREAM2.QUEUE <= STREAM2.QUEUE - 1;
+-								STREAM2_STATUS_UPDATE <= '1';
++								if STREAM2_FEED = '1' then
++									if STREAM2.WR /= STREAM2.ST then
++										STREAM2.ST <= STREAM2.ST + 1;
++										STREAM2.STATUS <= STREAM2.STATUS or Q2_Q;
++										D := STREAM2.ST - STREAM2.DT;
++										if D /= 0 and D <= 128 then
++											STREAM2.DT <= STREAM2.ST;
++											STREAM2.DT_BYTE <= (others => '0');
++										end if;
++									end if;
++								else
++									STREAM2.QUEUE <= STREAM2.QUEUE - 1;
++									STREAM2_STATUS_UPDATE <= '1';
++								end if;
+ 							end if;
+ 						when x"92" =>
+ 							if STREAM2.DATA_REQ = '1' then
+-								STREAM2.OFFS <= STREAM2.OFFS + 1;
++								if STREAM2_FEED = '1' then
++									if STREAM2.WR /= STREAM2.DT then
++										if STREAM2.DT_BYTE = 21 then
++											STREAM2.DT_BYTE <= (others => '0');
++											STREAM2.DT <= STREAM2.DT + 1;
++										else
++											STREAM2.DT_BYTE <= STREAM2.DT_BYTE + 1;
++										end if;
++									end if;
++								else
++									STREAM2.OFFS <= STREAM2.OFFS + 1;
++								end if;
+ 							end if;
+ 						when x"93" =>
+ 							STREAM2.STATUS <= (others => '0');
+@@ -258,6 +465,7 @@ begin
+ 	end process;
+ 	
+ 	process( RST_N, CLK)
++		variable CNT : unsigned(7 downto 0);
+ 	begin
+ 		if RST_N = '0' then
+ 			DO <= (others => '0');
+@@ -271,12 +479,17 @@ begin
+ 					when x"8A" => 
+ 						if STREAM1.STATUS_REQ = '0' or STREAM1.DATA_REQ = '0' then
+ 							DO <= x"00";
++						elsif STREAM1_FEED = '1' then
++							CNT := STREAM1.WR - STREAM1.ST;
++							if CNT > 127 then DO <= x"7F"; else DO <= std_logic_vector(CNT); end if;
+ 						else
+ 							DO <= std_logic_vector(STREAM1.QUEUE);
+ 						end if;
+ 					when x"8B" => 
+ 						if STREAM1.STATUS_REQ = '0' then
+ 							DO <= x"00";
++						elsif STREAM1_FEED = '1' then
++							if STREAM1.WR /= STREAM1.ST then DO <= Q1_Q; else DO <= x"00"; end if;
+ 						else
+ 							DO <= STREAM1.QSTATUS;
+ 						end if;
+@@ -298,6 +511,8 @@ begin
+ 								when 17 => DO <= YEAR(15 downto 8);
+ 								when others => DO <= (others => '0');
+ 							end case;
++						elsif STREAM1_FEED = '1' then
++							if STREAM1.WR /= STREAM1.DT then DO <= Q1_Q; else DO <= x"FF"; end if;
+ 						elsif STREAM1.CHANNEL >= "00"&x"121" and STREAM1.CHANNEL <= "00"&x"124" then
+ 							DO <= STREAM1_DATA_Q;
+ 						else
+@@ -312,12 +527,17 @@ begin
+ 					when x"90" => 
+ 						if STREAM2.STATUS_REQ = '0' or STREAM2.DATA_REQ = '0' then
+ 							DO <= x"00";
++						elsif STREAM2_FEED = '1' then
++							CNT := STREAM2.WR - STREAM2.ST;
++							if CNT > 127 then DO <= x"7F"; else DO <= std_logic_vector(CNT); end if;
+ 						else
+ 							DO <= std_logic_vector(STREAM2.QUEUE);
+ 						end if;
+ 					when x"91" =>
+ 						if STREAM2.STATUS_REQ = '0' then
+ 							DO <= x"00";
++						elsif STREAM2_FEED = '1' then
++							if STREAM2.WR /= STREAM2.ST then DO <= Q2_Q; else DO <= x"00"; end if;
+ 						else
+ 							DO <= STREAM2.QSTATUS;
+ 						end if;
+@@ -339,6 +559,8 @@ begin
+ 								when 17 => DO <= YEAR(15 downto 8);
+ 								when others => DO <= (others => '0');
+ 							end case;
++						elsif STREAM2_FEED = '1' then
++							if STREAM2.WR /= STREAM2.DT then DO <= Q2_Q; else DO <= x"FF"; end if;
+ 						elsif STREAM2.CHANNEL >= "00"&x"121" and STREAM2.CHANNEL <= "00"&x"124" then
+ 							DO <= STREAM2_DATA_Q;
+ 						else
+diff --git a/rtl/hps_ext.v b/rtl/hps_ext.v
+index a1eeead..22b53d7 100644
+--- a/rtl/hps_ext.v
++++ b/rtl/hps_ext.v
+@@ -38,7 +38,17 @@ module hps_ext
+ 	input      [21:0] msu_audio_sector,
+ 	input             msu_audio_download,
+ 
+-	output reg [31:0] msu_data_base
++	output reg [31:0] msu_data_base,
++
++	// Satellaview receiver (BSX_BS.vhd): Main reads the streams' channels and
++	// free queue space, and turns its feed on and off (support/snes/bsx.cpp)
++	output reg        bsx_feed_en,
++	input      [13:0] bsx_ch1,
++	input       [7:0] bsx_gen1,
++	input       [7:0] bsx_free1,
++	input      [13:0] bsx_ch2,
++	input       [7:0] bsx_gen2,
++	input       [7:0] bsx_free2
+ );
+ 
+ assign EXT_BUS[15:0] = io_dout;
+@@ -52,8 +62,11 @@ localparam EXT_CMD_MAX = CD_SET;
+ 
+ localparam CD_GET = 'h34;
+ localparam CD_SET = 'h35;
++localparam BSX_GET = 'h50;
++localparam BSX_SET = 'h51;
+ 
+ reg [15:0] io_dout;
++initial bsx_feed_en = 0;
+ reg        dout_en = 0;
+ reg  [9:0] byte_cnt;
+ 
+@@ -77,7 +90,7 @@ always@(posedge clk_sys) begin
+ 
+ 		if(byte_cnt == 0) begin
+ 			cmd <= io_din;
+-			dout_en <= (io_din >= EXT_CMD_MIN && io_din <= EXT_CMD_MAX);
++			dout_en <= (io_din >= EXT_CMD_MIN && io_din <= EXT_CMD_MAX) || io_din == BSX_GET || io_din == BSX_SET;
+ 			if(io_din == CD_GET) io_dout <= cd_req;
+ 		end else begin
+ 			case(cmd)
+@@ -98,6 +111,17 @@ always@(posedge clk_sys) begin
+ 							3: cd_out[47:32] <= io_din;
+ 						endcase
+ 					end
++
++				BSX_GET:
++					case(byte_cnt)
++						1: io_dout <= {bsx_feed_en, 1'b0, bsx_ch1};
++						2: io_dout <= {bsx_gen1, bsx_free1};
++						3: io_dout <= {2'b00, bsx_ch2};
++						4: io_dout <= {bsx_gen2, bsx_free2};
++					endcase
++
++				BSX_SET:
++					if(byte_cnt == 1) bsx_feed_en <= io_din[0];
+ 			endcase
+ 		end
+ 	end
+diff --git a/rtl/main.v b/rtl/main.v
+index 98e7eef..6e243d2 100644
+--- a/rtl/main.v
++++ b/rtl/main.v
+@@ -86,6 +86,20 @@ module main (
+ 
+ 	input      [64:0] EXT_RTC,
+ 
++	// Satellaview receiver queues (rtl/chip/BSX/BSX_BS.vhd), filled by Main
++	input             BSX_FEED_EN,
++	input             BSX_FEED_SOF,
++	input             BSX_FEED_STREAM,
++	input       [7:0] BSX_FEED_GEN,
++	input             BSX_FEED_WR,
++	input       [7:0] BSX_FEED_DATA,
++	output     [13:0] BSX_CH1,
++	output      [7:0] BSX_GEN1,
++	output      [7:0] BSX_FREE1,
++	output     [13:0] BSX_CH2,
++	output      [7:0] BSX_GEN2,
++	output      [7:0] BSX_FREE2,
++
+ 	input             GG_EN,
+ 	input     [128:0] GG_CODE,
+ 	input             GG_RESET,
+@@ -835,10 +849,26 @@ BSXMap BSXMap
+ 	.rom_mask(ROM_MASK),
+ 	.bsram_mask(RAM_MASK),
+ 
+-	.ext_rtc(EXT_RTC)
++	.ext_rtc(EXT_RTC),
++
++	.bs_feed_en(BSX_FEED_EN),
++	.bs_feed_sof(BSX_FEED_SOF),
++	.bs_feed_stream(BSX_FEED_STREAM),
++	.bs_feed_gen(BSX_FEED_GEN),
++	.bs_feed_wr(BSX_FEED_WR),
++	.bs_feed_data(BSX_FEED_DATA),
++	.bs_ch1(BSX_CH1),
++	.bs_gen1(BSX_GEN1),
++	.bs_free1(BSX_FREE1),
++	.bs_ch2(BSX_CH2),
++	.bs_gen2(BSX_GEN2),
++	.bs_free2(BSX_FREE2)
+ );
+-end else
++end else begin
+ assign MAP_ACTIVE[5] = 0;
++assign BSX_CH1 = 0; assign BSX_GEN1 = 0; assign BSX_FREE1 = 0;
++assign BSX_CH2 = 0; assign BSX_GEN2 = 0; assign BSX_FREE2 = 0;
++end
+ endgenerate
+ 
+ wire [7:0]  SUFAMI_DO;
+diff --git a/sim/Makefile b/sim/Makefile
+index 1d2b4d3..a551f7b 100644
+--- a/sim/Makefile
++++ b/sim/Makefile
+@@ -7,7 +7,7 @@
+ 
+ GHDL_IMAGE ?= hdlc/ghdl:yosys
+ BUILD      := build
+-TOPS       := SNES DSP_LHRomMap SA1Map SufamiMap
++TOPS       := SNES DSP_LHRomMap SA1Map SufamiMap BSXMap
+ VLOG_SV    := ../rtl/main.v ../rtl/netplay.sv ../rtl/ioport.sv ../rtl/cheatcodes.sv ../rtl/savestates.sv \
+               ../rtl/savestates_regs.sv ../rtl/savestates_map.sv ../rtl/savestates_sa1.sv
+ VHDL_SRC   := $(shell sed 's|^|../|' vhdl_files.txt)
+@@ -24,7 +24,7 @@ $(BUILD)/analyzed: vhdl_files.txt ghdl_fixes.txt ghdl_prep.py $(VHDL_SRC) $(wild
+ 	cd .. && python3 -I sim/ghdl_prep.py sim/vhdl_files.txt sim/$(BUILD)/vhdl sim/$(BUILD)/ghdl
+ 	touch $@
+ 
+-$(BUILD)/vlog/vhdl_all.v: $(BUILD)/analyzed merge_vlog.py ../rtl/main.v
++$(BUILD)/vlog/vhdl_all.v: $(BUILD)/analyzed merge_vlog.py ../rtl/main.v Makefile
+ 	mkdir -p $(BUILD)/vlog
+ 	for e in $(TOPS); do \
+ 		$(DOCKER) -v $(abspath $(BUILD))/vhdl:/out -v $(abspath $(BUILD))/ghdl:/work -w /out $(GHDL_IMAGE) \
+@@ -33,14 +33,16 @@ $(BUILD)/vlog/vhdl_all.v: $(BUILD)/analyzed merge_vlog.py ../rtl/main.v
+ 	done
+ 	python3 -I merge_vlog.py $@ ../rtl/main.v $(addprefix $(BUILD)/vlog/,$(addsuffix .v,$(TOPS)))
+ 
+-obj/snes_sim: $(BUILD)/vlog/vhdl_all.v sim_top.sv snes_sim.cpp $(VLOG_SV)
++BSX_FEED   := ../../Main_MiSTer/support/snes/bsx_feed.cpp
++
++obj/snes_sim: $(BUILD)/vlog/vhdl_all.v sim_top.sv snes_sim.cpp $(VLOG_SV) $(BSX_FEED)
+ 	verilator --cc --exe --build -j 0 $(VFLAGS) -Mdir obj -o snes_sim \
+-		sim_top.sv $(VLOG_SV) $(BUILD)/vlog/vhdl_all.v snes_sim.cpp
++		sim_top.sv $(VLOG_SV) $(BUILD)/vlog/vhdl_all.v snes_sim.cpp $(abspath $(BSX_FEED))
+ 
+ # Same with VCD tracing (TRACE_FROM/TRACE_TO = common cycles in --compare)
+-obj_trace/snes_sim: $(BUILD)/vlog/vhdl_all.v sim_top.sv snes_sim.cpp $(VLOG_SV)
++obj_trace/snes_sim: $(BUILD)/vlog/vhdl_all.v sim_top.sv snes_sim.cpp $(VLOG_SV) $(BSX_FEED)
+ 	verilator --cc --exe --build -j 0 --trace $(VFLAGS) -CFLAGS -DTRACE -Mdir obj_trace -o snes_sim \
+-		sim_top.sv $(VLOG_SV) $(BUILD)/vlog/vhdl_all.v snes_sim.cpp
++		sim_top.sv $(VLOG_SV) $(BUILD)/vlog/vhdl_all.v snes_sim.cpp $(abspath $(BSX_FEED))
+ 
+ trace: obj_trace/snes_sim
+ 
+diff --git a/sim/bsx_satdata.py b/sim/bsx_satdata.py
+new file mode 100644
+index 0000000..0162566
+--- /dev/null
++++ b/sim/bsx_satdata.py
+@@ -0,0 +1,46 @@
++#!/usr/bin/env python3
++"""SatData files for the BS-X tests in snes_sim (--satdata DIR).
++
++  bsx_satdata.py mif DIR          the core's built-in broadcast (rtl/chip/BSX/
++                                   bsx121-124.mif) as BSX0121-0.bin ... BSX0124-0.bin:
++                                   fed through the queues, the town must look as
++                                   with the built-in data
++  bsx_satdata.py mif DIR TEXT     the same with another welcome text (channel
++                                   0x121), to see that the feed is what is shown
++
++Each channel of the built-in broadcast is one packet, as the core serves it
++(CHANNEL_LIST in BSX_BS.vhd: start and 22-byte frames).
++"""
++import os, re, sys
++
++CHANNELS = {0x121: (0x000, 3), 0x122: (0x042, 15), 0x123: (0x18C, 2), 0x124: (0x1B8, 5)}
++
++
++def read_mif(path):
++    mem = bytearray(1024)
++    for a, v in re.findall(r'^\s*([0-9A-Fa-f]+)\s*:\s*([0-9A-Fa-f]+)\s*;', open(path).read(), re.M):
++        mem[int(a, 16)] = int(v, 16)
++    return mem
++
++
++def main():
++    if len(sys.argv) < 3 or sys.argv[1] != 'mif':
++        sys.exit(__doc__)
++    here = os.path.dirname(os.path.abspath(__file__))
++    mem = read_mif(os.path.join(here, '..', 'rtl', 'chip', 'BSX', 'bsx121-124.mif'))
++    out = sys.argv[2]
++    os.makedirs(out, exist_ok=True)
++    for ch, (offs, frames) in CHANNELS.items():
++        data = bytearray(mem[offs:offs + frames * 22])
++        if ch == 0x121 and len(sys.argv) > 3:
++            # message packet: 10-byte header, then the text (0x0D new line, 0 at the end)
++            text = sys.argv[3].encode('ascii').replace(b'|', b'\r')[:frames * 22 - 11]
++            body = data[10:]
++            body[:] = text + bytes(len(body) - len(text))
++            data[10:] = body
++        open(os.path.join(out, 'BSX%04X-0.bin' % ch), 'wb').write(data)
++        print('BSX%04X-0.bin: %d bytes' % (ch, len(data)))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/sim/sim_top.sv b/sim/sim_top.sv
+index a3c0903..7b9ac55 100644
+--- a/sim/sim_top.sv
++++ b/sim/sim_top.sv
+@@ -15,6 +15,19 @@ module sim_top (
+ 	input  [23:0] ram_mask,
+ 	input   [3:0] ram_size,
+ 	input         pal,
++	input  [64:0] ext_rtc,        // SNES.sv: RTC from Main (BS-X time channel)
++	input         bsx_feed_en,    // BS-X receiver queues (SNES.sv: from Main over hps_ext and ioctl index 5)
++	input         bsx_feed_sof,
++	input         bsx_feed_stream,
++	input   [7:0] bsx_feed_gen,
++	input         bsx_feed_wr,
++	input   [7:0] bsx_feed_data,
++	output [13:0] bsx_ch1,
++	output  [7:0] bsx_gen1,
++	output  [7:0] bsx_free1,
++	output [13:0] bsx_ch2,
++	output  [7:0] bsx_gen2,
++	output  [7:0] bsx_free2,
+ 
+ 	input  [11:0] joy0,           // the local pad (also netplay's local_joy)
+ 	input  [11:0] joy1,
+@@ -196,7 +209,7 @@ main #(
+ 	.USE_SA1(1'b1),
+ 	.USE_DSPn(1'b1),
+ 	.USE_SPC7110(1'b0),
+-	.USE_BSX(1'b0),
++	.USE_BSX(1'b1),
+ 	.USE_SUFAMI(1'b0),
+ 	.USE_MSU(1'b0),
+ 	.USE_SS(1'b0)
+@@ -286,7 +299,19 @@ main #(
+ 	.JOY2_P6_in(1'b1),
+ 	.SNI_JOY(),
+ 
+-	.EXT_RTC(65'd0),
++	.EXT_RTC(ext_rtc),
++	.BSX_FEED_EN(bsx_feed_en),
++	.BSX_FEED_SOF(bsx_feed_sof),
++	.BSX_FEED_STREAM(bsx_feed_stream),
++	.BSX_FEED_GEN(bsx_feed_gen),
++	.BSX_FEED_WR(bsx_feed_wr),
++	.BSX_FEED_DATA(bsx_feed_data),
++	.BSX_CH1(bsx_ch1),
++	.BSX_GEN1(bsx_gen1),
++	.BSX_FREE1(bsx_free1),
++	.BSX_CH2(bsx_ch2),
++	.BSX_GEN2(bsx_gen2),
++	.BSX_FREE2(bsx_free2),
+ 
+ 	.GG_EN(1'b0),
+ 	.GG_CODE(129'd0),
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index 9cf69bd..383b785 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -25,7 +25,9 @@
+ #include <set>
+ #include <memory>
+ #include <map>
++#include <algorithm>
+ #include <deque>
++#include "../../Main_MiSTer/support/snes/bsx_feed.h"
+ #include "Vsim_top.h"
+ #include "verilated.h"
+ #ifdef TRACE
+@@ -95,6 +97,7 @@ static Cart detect(const uint8_t *d, uint32_t size)
+ 		if (ramsz > 6) ramsz = 6;
+ 		c.rom_type |= 0x70; c.kind = "GSU";
+ 	}
++	if (!memcmp(d + 0x7fc0, "Satellaview BS-X     ", 21)) { c.rom_type = 0x30; c.kind = "BS-X"; }   // snes.cpp: hdr[1] = 0x30
+ 	uint8_t region = d[a + 0x19];
+ 	c.pal = (region >= 0x02 && region <= 0x0C) || region == 0x11;
+ 	c.rom_size = romsz; c.ram_size = ramsz;
+@@ -108,6 +111,8 @@ struct Machine {
+ 	uint32_t vram1_a = 0, vram2_a = 0, aram_a = 0, bsram_a = 0;
+ 	bool vram_oe_d = true, read_pulse = false;
+ 	uint64_t cycle = 0;
++	std::map<uint32_t, uint32_t> romhist;   // ROMHIST: ROM reads per address in the current frame
++	bool romhist_on = getenv("ROMHIST") != nullptr;
+ 
+ 	// netplay's DDR channel: a word-addressed mailbox with random latency
+ 	std::map<uint32_t, uint64_t> ddr;   // byte address -> word
+@@ -132,6 +137,7 @@ struct Machine {
+ 		top->ram_mask = cart.ram_size ? (1024u << cart.ram_size) - 1 : 0;
+ 		top->ram_size = cart.ram_size;
+ 		top->pal = cart.pal;
++		top->ext_rtc[0] = 0; top->ext_rtc[1] = 0; top->ext_rtc[2] = 0;
+ 		top->joy0 = 0; top->joy1 = 0;
+ 		top->reset = 1;
+ 		top->freeze = 0;
+@@ -166,6 +172,7 @@ struct Machine {
+ 			else sdram[ra] = (ra & 1) ? (r_d >> 8) : (r_d & 0xff);
+ 		}
+ 		if (r_oe) {
++			if (romhist_on) romhist[ra]++;
+ 			uint16_t w = sdram[ra & ~1u] | (sdram[ra | 1] << 8);
+ 			t->rom_q = ((ra & 1) && !r_word) ? (uint16_t)((w & 0xff00) | (w >> 8)) : w;
+ 		}
+@@ -417,6 +424,70 @@ static int run_netplay(const std::vector<uint8_t> &rom, const Cart &cart, int fr
+ 	return ok ? 0 : 1;
+ }
+ 
++// ---------------------------------------------------------------------------
++// --satdata DIR: Main's Satellaview feed (support/snes/bsx_feed.cpp, the same
++// code as on the MiSTer) fills the receiver's queues from DIR/BSXhhhh-N.bin.
++// Main polls the core about every millisecond (SNES.sv: hps_ext) and writes a
++// batch the way ioctl index 5 does: a start pulse with stream and generation,
++// then one byte every 4 clocks.
++struct FeedDriver {
++	BsxFeed feed;
++	std::deque<uint8_t> bytes;    // the batch being written (header already applied)
++	uint64_t next_poll = 0;
++	int stream = 0, gap = 0;
++	bool pending_sof = false;
++	uint32_t batches = 0, frames = 0;
++	explicit FeedDriver(const std::string &dir)
++		: feed([dir](uint16_t lci, int n, std::vector<uint8_t> &out) {
++			char path[1024];
++			snprintf(path, sizeof path, "%s/BSX%04X-%d.bin", dir.c_str(), lci, n);
++			FILE *f = fopen(path, "rb");
++			if (!f) return false;
++			uint8_t b[4096]; size_t k;
++			while ((k = fread(b, 1, sizeof b, f)) > 0) out.insert(out.end(), b, b + k);
++			fclose(f);
++			return true;
++		}) {}
++	// before each clock edge
++	void tick(Vsim_top *t, uint64_t cycle) {
++		t->bsx_feed_sof = 0;
++		t->bsx_feed_wr = 0;
++		if (pending_sof) {
++			t->bsx_feed_sof = 1;
++			pending_sof = false;
++			gap = 4;
++			return;
++		}
++		if (!bytes.empty()) {
++			if (--gap > 0) return;
++			gap = 4;
++			t->bsx_feed_data = bytes.front();
++			t->bsx_feed_wr = 1;
++			bytes.pop_front();
++			return;
++		}
++		if (cycle < next_poll) return;
++		next_poll = cycle + 21477;    // ~1 ms
++		BsxCoreState st;
++		st.ch[0] = t->bsx_ch1; st.gen[0] = t->bsx_gen1; st.free[0] = t->bsx_free1;
++		st.ch[1] = t->bsx_ch2; st.gen[1] = t->bsx_gen2; st.free[1] = t->bsx_free2;
++		for (int s = 0; s < 2; s++) {
++			std::vector<uint8_t> b = feed.poll(st, s, cycle * 1000000ULL / 21477270ULL);
++			if (b.size() < 2) continue;
++			t->bsx_feed_stream = b[0];
++			t->bsx_feed_gen = b[1];
++			bytes.assign(b.begin() + 2, b.end());
++			pending_sof = true;
++			batches++;
++			frames += (uint32_t)(bytes.size() / BsxFeed::FRAME);
++			if (getenv("FEED_LOG"))
++				fprintf(stderr, "feed: stream %d ch %04x gen %u file %d, %zu frames (free %u)\n", s, st.ch[s],
++				        st.gen[s], feed.file_index(s), bytes.size() / BsxFeed::FRAME, st.free[s]);
++			break;
++		}
++	}
++};
++
+ int main(int argc, char **argv)
+ {
+ 	Verilated::commandArgs(argc, argv);
+@@ -427,6 +498,7 @@ int main(int argc, char **argv)
+ 	}
+ 	const char *rom_path = argv[1];
+ 	const char *dirty_path = nullptr;
++	const char *satdata = nullptr, *bspak = nullptr;
+ 	int dirty_frames = 0;
+ 	int frames = 60;
+ 	std::string ppm_dir;
+@@ -453,6 +525,8 @@ int main(int argc, char **argv)
+ 		else if (!strcmp(argv[i], "--freeze-at") && i + 2 < argc) { at_frame = atoi(argv[++i]); at_len = atol(argv[++i]); }
+ 		else if (!strcmp(argv[i], "--dump") && i + 2 < argc) { dump_frame = atoi(argv[++i]); dump_path = argv[++i]; }
+ 		else if (!strcmp(argv[i], "--dirty") && i + 2 < argc) { dirty_path = argv[++i]; dirty_frames = atoi(argv[++i]); }
++		else if (!strcmp(argv[i], "--satdata") && i + 1 < argc) satdata = argv[++i];
++		else if (!strcmp(argv[i], "--bspak") && i + 1 < argc) bspak = argv[++i];
+ 	}
+ 
+ 	// ROM into "SDRAM" at 0, as the cart download does (copier header skipped)
+@@ -473,6 +547,18 @@ int main(int argc, char **argv)
+ 	std::vector<uint8_t> rom;
+ 	Cart cart;
+ 	if (!read_rom(rom_path, rom, cart)) return 2;
++	if (cart.rom_type == 0x30) {
++		// BS-X: the memory pack follows the BIOS at 1 MB (Main sends a .bs file
++		// after bsx_bios.rom); without one an erased pack (all $FF)
++		rom.resize(0x200000, 0xFF);
++		if (bspak) {
++			FILE *f = fopen(bspak, "rb");
++			if (!f) { perror(bspak); return 2; }
++			size_t k = fread(rom.data() + 0x100000, 1, 0x100000, f);
++			fclose(f);
++			fprintf(stderr, "memory pack %s: %zu bytes at 0x100000\n", bspak, k);
++		}
++	}
+ 
+ 
+ 	// optional input script: lines "frame joy0 joy1" (hex joys), applied from that frame on
+@@ -498,6 +584,14 @@ int main(int argc, char **argv)
+ 		                   dirty_path ? &cart2 : nullptr, dirty_frames);
+ 	Machine m(dirty_path ? rom2 : rom, dirty_path ? cart2 : cart);   // the machine that is reported (B in --compare)
+ 	if (dirty_path) make_dirty(m, dirty_frames, rom, cart);
++	std::unique_ptr<FeedDriver> fd;
++	if (satdata) { fd.reset(new FeedDriver(satdata)); m.top->bsx_feed_en = 1; }
++	{
++		// the clock Main sends (EXT_RTC, BCD): 2026-11-21 18:00:00, Saturday; bit 64 toggles to load it
++		m.top->ext_rtc[0] = 0x21180000u;               // day 21, hour 18, min 00, sec 00
++		m.top->ext_rtc[1] = (6u << 16) | (0x26u << 8) | 0x11u;   // weekday 6, year 26, month 11
++		m.top->ext_rtc[2] = 1;
++	}
+ 	if (dirty_path && getenv("DIRTY_COMPARE")) {
+ 		// a fresh machine and the dirty one, in step from the cycle RESET_N rises:
+ 		// the first core output that differs is where the leftover state shows
+@@ -560,6 +654,7 @@ int main(int argc, char **argv)
+ 		VerilatedVcdC *saved = m.vcd;
+ 		if (was_frozen) m.vcd = nullptr;
+ #endif
++		if (fd && !was_frozen) fd->tick(t, m.cycle);
+ 		m.step();
+ #ifdef TRACE
+ 		m.vcd = saved;
+@@ -610,6 +705,16 @@ int main(int argc, char **argv)
+ 				       (unsigned long long)fnv(FNV0, m.wram.data(), m.wram.size()),
+ 				       (unsigned long long)fnv(fnv(FNV0, m.vram1.data(), m.vram1.size()), m.vram2.data(), m.vram2.size()),
+ 				       (unsigned long long)fnv(FNV0, m.aram.data(), m.aram.size()));
++				if (fd && getenv("FEED_LOG")) printf("  feed ch1 %04x gen %u free %u  ch2 %04x gen %u free %u  batches %u frames %u\n", t->bsx_ch1, t->bsx_gen1, t->bsx_free1, t->bsx_ch2, t->bsx_gen2, t->bsx_free2, fd->batches, fd->frames);
++				if (m.romhist_on) {   // the 8 most read ROM addresses of this frame
++					std::vector<std::pair<uint32_t, uint32_t>> v;
++					for (auto &e : m.romhist) v.push_back({e.second, e.first});
++					std::sort(v.rbegin(), v.rend());
++					printf("  rom");
++					for (size_t i = 0; i < v.size() && i < 8; i++) printf(" %06x:%u", v[i].second, v[i].first);
++					printf("\n");
++					m.romhist.clear();
++				}
+ 				fflush(stdout);
+ 				if (frame == dump_frame) {
+ 					if (FILE *f = fopen(dump_path.c_str(), "wb")) { fwrite(m.wram.data(), 1, m.wram.size(), f); fclose(f); }
+-- 
+2.43.0
+

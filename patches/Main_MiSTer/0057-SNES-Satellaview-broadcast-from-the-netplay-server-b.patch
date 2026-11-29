@@ -1,0 +1,657 @@
+From 7e5d49ebc6c8fc9122276a4c8917ec64093edf67 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 15:54:32 +0100
+Subject: [PATCH 057/106] SNES: Satellaview broadcast from the netplay server
+ (bsx=server|sd|off): GET /bsx on its own thread every 30 s, kept in memory,
+ fed as from SatData; T3x test_bsx_net
+---
+ support/netplay/netplay.cpp           |  17 +++
+ support/netplay/netplay.h             |   4 +
+ support/netplay/test/Makefile         |  10 +-
+ support/netplay/test/test_bsx_net.cpp | 173 ++++++++++++++++++++++
+ support/snes/bsx.cpp                  |  51 +++++--
+ support/snes/bsx_net.cpp              | 198 ++++++++++++++++++++++++++
+ support/snes/bsx_net.h                |  54 +++++++
+ 7 files changed, 496 insertions(+), 11 deletions(-)
+ create mode 100644 support/netplay/test/test_bsx_net.cpp
+ create mode 100644 support/snes/bsx_net.cpp
+ create mode 100644 support/snes/bsx_net.h
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 90e0644..efafc1c 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -70,6 +70,7 @@ struct Config
+ 	char     key[64] = {};
+ 	char     name[17] = {};               // player name in the lobby (clean_name)
+ 	bool     direct = true;               // server mode: try hole punching
++	char     bsx[8] = {};                 // Satellaview: server, sd, off (empty: server when server= is set)
+ };
+ 
+ // Player names: letters, digits, space and -_. , at most 16; å ä ö -> a a o
+@@ -166,6 +167,7 @@ static bool load_config(Config *c)
+ 		else if (!strcasecmp(k, "server")) snprintf(c->server, sizeof(c->server), "%s", v);
+ 		else if (!strcasecmp(k, "key"))   snprintf(c->key, sizeof(c->key), "%s", v);
+ 		else if (!strcasecmp(k, "name"))  clean_name(v, c->name, sizeof(c->name));
++		else if (!strcasecmp(k, "bsx"))   snprintf(c->bsx, sizeof(c->bsx), "%s", v);
+ 		else if (!strcasecmp(k, "direct")) c->direct = !(!strcasecmp(v, "no") || !strcasecmp(v, "0") || !strcasecmp(v, "off"));
+ 	}
+ 	fclose(f);
+@@ -182,6 +184,21 @@ static void split_hostport(const char *in, uint16_t def, char *host, size_t cap,
+ 	if (c) { *c = 0; *port = (uint16_t)strtoul(c + 1, nullptr, 10); if (!*port) *port = def; }
+ }
+ 
++// Satellaview (support/snes/bsx.cpp, SPEC 16.5): netplay.ini's bsx= and the
++// server for it. Reads the file itself: netplay does not run for BS-X games.
++int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key)
++{
++	Config c;
++	load_config(&c);
++	if (!strcasecmp(c.bsx, "off")) return 0;
++	if (!strcasecmp(c.bsx, "sd") || !c.server[0]) return 1;
++	char h[128];
++	split_hostport(c.server, c.port, h, sizeof(h), port);
++	*host = h;
++	*key = c.key;
++	return 2;
++}
++
+ static bool resolve(const char *host, uint16_t port, sockaddr_in *out)
+ {
+ 	addrinfo hints {}, *res = nullptr;
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index 9de4ebb..ef9aa07 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -19,6 +19,10 @@ bool netplay_take_file(const char *name, unsigned char index);   // user_io_file
+ // the cart's configuration word); in between each piece of ROM as it goes to the
+ // core (index, offset in the index, data): the program and M1 make its identity
+ #include <stdint.h>
++// Satellaview (SPEC 16.5): netplay.ini's bsx=: 0 off, 1 SatData on the SD card,
++// 2 the server's broadcast (host, port, key filled in)
++#include <string>
++int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key);
+ bool netplay_neogeo_before(const char *name, int cd_en);
+ void netplay_neogeo_data(int index, uint32_t offset, const uint8_t *data, uint32_t len);
+ void netplay_neogeo_loaded(const char *name, int cd_en, uint32_t config);
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index a575b5a..31e7caa 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -8,9 +8,10 @@ ENGINE   := ../netplay_proto.cpp ../netplay_session.cpp
+ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
+ 
+ .PHONY: test clean
+-test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed udp_harness
++test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net udp_harness
+ 	./test_netplay
+ 	./test_bsx_feed
++	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_net
+ 	./test_ne2000
+ 	./test_eth_link
+ 	./test_rfu
+@@ -76,6 +77,11 @@ test_eth_link: test_eth_link.cpp ../eth_link.cpp ../eth_link.h ../netplay_sessio
+ test_bsx_feed: test_bsx_feed.cpp ../../snes/bsx_feed.cpp ../../snes/bsx_feed.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_bsx_feed.cpp ../../snes/bsx_feed.cpp
+ 
++# the server's Satellaview broadcast (SPEC 16.5); BSX_SERVER: a netplay-server with GET /bsx
++BSX_SERVER ?= $(abspath ../../../../server/build/netplay-server-linux-amd64)
++test_bsx_net: test_bsx_net.cpp ../../snes/bsx_net.cpp ../../snes/bsx_net.h
++	$(CXX) $(CXXFLAGS) -o $@ test_bsx_net.cpp ../../snes/bsx_net.cpp -lpthread
++
+ test_ne2000: test_ne2000.cpp ../ne2000.cpp ../ne2000.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_ne2000.cpp
+ 
+@@ -99,4 +105,4 @@ udp_harness: $(ENGINE) $(RFU) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS
+ 	  -o $@ $(ENGINE) $(RFU) ../netplay.cpp udp_harness.cpp md5.o -lpthread
+ 
+ clean:
+-	rm -f test_bsx_feed test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o
++	rm -f test_bsx_feed test_bsx_net test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+new file mode 100644
+index 0000000..32c2597
+--- /dev/null
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -0,0 +1,173 @@
++// T3x (SPEC 16.6): Main's fetch of the server's Satellaview broadcast
++// (support/snes/bsx_net.cpp). bsx_parse against good and broken bodies; with
++// NP_BSX_SERVER (a netplay-server binary) also against the real server: the
++// files Main holds are the ones the server exports (-export-bsx), an unchanged
++// broadcast answers 304, a wrong key gets nothing, and stopping is quick.
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <chrono>
++#include <fstream>
++#include <functional>
++#include <sstream>
++#include <thread>
++#include "../../snes/bsx_net.h"
++
++static int checks, failed;
++static void check(bool ok, const char *what)
++{
++	checks++;
++	if (!ok) { failed++; printf("FAIL %s\n", what); }
++}
++
++static void put16(std::string &b, unsigned v) { b += (char)(v & 0xFF); b += (char)(v >> 8); }
++static void put32(std::string &b, uint32_t v) { put16(b, v & 0xFFFF); put16(b, v >> 16); }
++
++static std::string body(uint32_t version, const std::vector<std::pair<uint32_t, std::string>> &files)
++{
++	std::string b = "BSX1";
++	put32(b, version);
++	put16(b, files.size());
++	for (auto &f : files)
++	{
++		put16(b, f.first >> 16);
++		put16(b, f.first & 0xFFFF);
++		put32(b, f.second.size());
++		b += f.second;
++	}
++	return b;
++}
++
++static void test_parse()
++{
++	uint32_t v = 0;
++	BsxFiles files;
++	std::string good = body(77, {{bsx_file_key(0x124, 0), "map"}, {bsx_file_key(0x130, 1), std::string("\0\1", 2)}});
++	check(bsx_parse(good, &v, &files) && v == 77 && files.size() == 2, "parse: a good body");
++	check(files[bsx_file_key(0x130, 1)] == std::vector<uint8_t>({0, 1}), "parse: file bytes");
++
++	BsxFiles keep = files;
++	uint32_t kv = v;
++	auto bad = [&](const std::string &b, const char *what) {
++		check(!bsx_parse(b, &v, &files) && v == kv && files == keep, what);
++	};
++	bad(good.substr(0, good.size() - 1), "parse: cut short");
++	bad(good + "x", "parse: bytes after the last file");
++	bad("BSX2" + good.substr(4), "parse: wrong magic");
++	bad(body(0, {{1, "a"}}), "parse: version 0");
++	bad(body(5, {{1, ""}}), "parse: an empty file");
++	std::string many = good;
++	many[8] = 3;   // three files announced, two there
++	bad(many, "parse: fewer files than announced");
++	bad("BSX1", "parse: no header");
++}
++
++static std::string read_file(const std::string &path)
++{
++	std::ifstream f(path, std::ios::binary);
++	std::stringstream s;
++	s << f.rdbuf();
++	return s.str();
++}
++
++static bool wait_for(const std::function<bool()> &cond, int ms)
++{
++	for (int t = 0; t < ms; t += 20)
++	{
++		if (cond()) return true;
++		std::this_thread::sleep_for(std::chrono::milliseconds(20));
++	}
++	return cond();
++}
++
++static int run_server(const char *bin, const std::string &ini, const char *extra_flag, const char *extra_arg)
++{
++	pid_t pid = fork();
++	if (pid == 0)
++	{
++		if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) _exit(126);
++		if (extra_flag) execl(bin, bin, "-config", ini.c_str(), extra_flag, extra_arg, (char *)nullptr);
++		else execl(bin, bin, "-config", ini.c_str(), (char *)nullptr);
++		_exit(127);
++	}
++	return pid;
++}
++
++static void test_server(const char *bin)
++{
++	char tmpl[] = "/tmp/test_bsx_net.XXXXXX";
++	std::string dir = mkdtemp(tmpl);
++	std::string ini = dir + "/netplay-server.ini";
++	std::ofstream(ini) << "port=47871\nkey=test key\nbsx_welcome=Hello from T3\n";
++
++	// the server's own export is what Main must end up holding
++	int st = 0;
++	waitpid(run_server(bin, ini, "-export-bsx", (dir + "/exp").c_str()), &st, 0);
++	if (!WIFEXITED(st) || WEXITSTATUS(st))
++	{
++		printf("SKIP server part: %s has no -export-bsx (a server without the Satellaview broadcast)\n", bin);
++		return;
++	}
++	pid_t srv = run_server(bin, ini, nullptr, nullptr);
++	std::this_thread::sleep_for(std::chrono::milliseconds(400));
++
++	{
++		BsxNet net("127.0.0.1", 47871, "test key", 150);
++		check(wait_for([&] { return net.version() != 0; }, 5000), "server: a broadcast arrives");
++		int found = 0;
++		for (uint16_t lci : {0x121, 0x122, 0x123, 0x124})
++		{
++			char name[64];
++			snprintf(name, sizeof(name), "/exp/BSX%04X-0.bin", lci);
++			std::string want = read_file(dir + name);
++			std::vector<uint8_t> got;
++			bool ok = net.file(lci, 0, got) && !want.empty() && std::string(got.begin(), got.end()) == want;
++			check(ok, "server: a file as the server exports it");
++			found += ok;
++		}
++		std::vector<uint8_t> none;
++		check(!net.file(0x121, 1, none) && !net.file(0x200, 0, none), "server: no file that was not sent");
++		std::string msg = read_file(dir + "/exp/BSX0121-0.bin");
++		check(msg.find("Hello from T3") != std::string::npos, "server: the welcome text from the ini");
++		uint32_t v = net.version();
++		check(wait_for([&] { return net.answers() >= 4; }, 5000) && net.version() == v, "server: unchanged broadcast (304), same version");
++		printf("[bsx_net] version %u, %d files, %u answers\n", v, found, net.answers());
++
++		auto t0 = std::chrono::steady_clock::now();
++		{
++			BsxNet slow("127.0.0.1", 47871, "test key", 60000);
++			std::this_thread::sleep_for(std::chrono::milliseconds(300));
++		}
++		long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
++		check(ms < 1500, "server: stopping does not wait for the interval");
++	}
++	{
++		BsxNet wrong("127.0.0.1", 47871, "not the key", 150);
++		std::this_thread::sleep_for(std::chrono::milliseconds(800));
++		check(wrong.version() == 0 && wrong.answers() == 0, "server: a wrong key gets no broadcast");
++	}
++	kill(srv, SIGTERM);
++	waitpid(srv, nullptr, 0);
++	{
++		BsxNet gone("127.0.0.1", 47871, "test key", 150);
++		std::this_thread::sleep_for(std::chrono::milliseconds(500));
++		check(gone.version() == 0, "server: none when the server is gone");
++	}
++	std::string rm = "rm -rf '" + dir + "'";
++	if (system(rm.c_str())) {}
++}
++
++int main()
++{
++	test_parse();
++	const char *srv = getenv("NP_BSX_SERVER");
++	struct stat sb;
++	if (srv && !stat(srv, &sb)) test_server(srv);
++	else printf("SKIP server part: NP_BSX_SERVER not set or missing\n");
++	printf("%s test_bsx_net: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
++	return failed ? 1 : 0;
++}
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 0796d55..33d3815 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -1,13 +1,15 @@
+ // Satellaview: Main feeds the SNES core's receiver (rtl/chip/BSX/BSX_BS.vhd).
+ //
+-// When a BS-X game (a .bs file, or bsx_bios.rom itself) is loaded and a
+-// SatData folder with a channel map (BSX0124-0.bin) is found, Main turns the
+-// core's feed on: every channel except the time is then served from the
+-// files, the same BSXhhhh-N.bin files Snes9x and bsnes-plus read (made with
+-// SatellaWave, for example). Without SatData the core keeps its small
+-// built-in broadcast. Folders, first found wins:
+-//   <folder of the loaded file>/SatData
+-//   games/SNES/SatData
++// When a BS-X game (a .bs file, or bsx_bios.rom itself) is loaded, Main turns
++// the core's feed on: every channel except the time is then served from the
++// same BSXhhhh-N.bin packet files Snes9x and bsnes-plus read (made with
++// SatellaWave, for example). Where they come from (netplay.ini bsx=):
++//   server (the default with server=): the netplay server's broadcast
++//     (bsx_net.cpp); a SatData folder until the server has answered
++//   sd: a SatData folder with a channel map (BSX0124-0.bin), first found of
++//     <folder of the loaded file>/SatData and games/SNES/SatData
++//   off: none
++// With none of them the core keeps its small built-in broadcast.
+ // Which frames go where is decided by BsxFeed (bsx_feed.cpp); this file only
+ // talks to the core: the state over hps_ext (BSX_GET/BSX_SET), the frames as
+ // downloads with index 5 during play (as the MSU audio).
+@@ -20,12 +22,16 @@
+ #include "../../spi.h"
+ #include "snes.h"
+ #include "bsx_feed.h"
++#include "bsx_net.h"
++#include "../netplay/netplay.h"
+ 
+ #define BSX_GET 0x50
+ #define BSX_SET 0x51
+ #define BSX_INDEX 5
+ 
+ static BsxFeed *feed;
++static BsxNet *net;
++static bool from_net;          // the feed reads the server's broadcast
+ static std::string satdir;
+ static uint64_t next_poll;
+ 
+@@ -72,12 +78,28 @@ void snes_bsx_init(const char *name)
+ {
+ 	delete feed;
+ 	feed = nullptr;
++	delete net;
++	net = nullptr;
++	from_net = false;
+ 	satdir.clear();
+ 	if (!name || !is_bsx(name)) {
+ 		set_feed(0);
+ 		return;
+ 	}
+ 
++	std::string host, key;
++	uint16_t port = 0;
++	int src = netplay_bsx_source(&host, &port, &key);
++	if (!src) {
++		printf("BS-X: bsx=off in netplay.ini, the core's own broadcast\n");
++		set_feed(0);
++		return;
++	}
++	if (src == 2) {
++		printf("BS-X: asking the server %s:%u for its broadcast\n", host.c_str(), port);
++		net = new BsxNet(host, port, key);
++	}
++
+ 	std::string dirs[2];
+ 	const char *slash = strrchr(name, '/');
+ 	dirs[0] = (slash ? std::string(name, slash - name) : std::string(".")) + "/SatData";
+@@ -89,7 +111,8 @@ void snes_bsx_init(const char *name)
+ 		}
+ 	}
+ 	if (satdir.empty()) {
+-		printf("BS-X: no SatData (BSX0124-0.bin in %s or %s), the core's own broadcast\n", dirs[0].c_str(), dirs[1].c_str());
++		printf("BS-X: no SatData (BSX0124-0.bin in %s or %s), the core's own broadcast%s\n",
++		       dirs[0].c_str(), dirs[1].c_str(), net ? " until the server answers" : "");
+ 		set_feed(0);
+ 		return;
+ 	}
+@@ -107,6 +130,16 @@ void snes_bsx_init(const char *name)
+ 
+ void snes_bsx_poll()
+ {
++	// the server's first broadcast: from now on the feed reads it
++	if (net && !from_net && net->version()) {
++		delete feed;
++		BsxNet *n = net;
++		feed = new BsxFeed([n](uint16_t lci, int i, std::vector<uint8_t> &out) { return n->file(lci, i, out); });
++		from_net = true;
++		next_poll = 0;
++		printf("BS-X: broadcast from the server\n");
++		set_feed(1);
++	}
+ 	if (!feed) return;
+ 	uint64_t now = now_us();
+ 	if (now < next_poll) return;
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+new file mode 100644
+index 0000000..59d4fab
+--- /dev/null
++++ b/support/snes/bsx_net.cpp
+@@ -0,0 +1,198 @@
++// Satellaview broadcast from the netplay server: see bsx_net.h.
++#include "bsx_net.h"
++
++#include <ctype.h>
++#include <errno.h>
++#include <netdb.h>
++#include <poll.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <chrono>
++
++static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
++
++bool bsx_parse(const std::string &body, uint32_t *version, BsxFiles *out)
++{
++	const uint8_t *p = (const uint8_t *)body.data();
++	size_t len = body.size();
++	if (len < 10 || memcmp(p, "BSX1", 4)) return false;
++	uint32_t v = le32(p + 4);
++	unsigned count = le16(p + 8);
++	size_t at = 10;
++	BsxFiles files;
++	for (unsigned i = 0; i < count; i++)
++	{
++		if (len - at < 8) return false;
++		uint16_t lci = le16(p + at), n = le16(p + at + 2);
++		uint32_t flen = le32(p + at + 4);
++		at += 8;
++		if (flen == 0 || flen > len - at) return false;
++		files[bsx_file_key(lci, n)].assign(p + at, p + at + flen);
++		at += flen;
++	}
++	if (at != len || !v) return false;
++	*version = v;
++	out->swap(files);
++	return true;
++}
++
++static std::string url_enc(const std::string &in)
++{
++	std::string out;
++	for (unsigned char c : in)
++	{
++		if (isalnum(c) || strchr("-_.~", c)) out += (char)c;
++		else { char h[4]; snprintf(h, sizeof(h), "%%%02X", c); out += h; }
++	}
++	return out;
++}
++
++BsxNet::BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms)
++	: host(host), path_key("/bsx?key=" + url_enc(key.empty() ? "-" : key)), port(port), interval_ms(interval_ms)
++{
++	thr = std::thread([this] { run(); });
++}
++
++BsxNet::~BsxNet()
++{
++	{
++		std::lock_guard<std::mutex> g(mtx);
++		quit = true;
++	}
++	cv.notify_all();
++	if (thr.joinable()) thr.join();
++}
++
++uint32_t BsxNet::version()
++{
++	std::lock_guard<std::mutex> g(mtx);
++	return ver;
++}
++
++unsigned BsxNet::answers()
++{
++	std::lock_guard<std::mutex> g(mtx);
++	return n_answers;
++}
++
++bool BsxNet::file(uint16_t lci, int n, std::vector<uint8_t> &out)
++{
++	std::lock_guard<std::mutex> g(mtx);
++	auto it = files.find(bsx_file_key(lci, n));
++	if (it == files.end()) return false;
++	out = it->second;
++	return true;
++}
++
++bool BsxNet::stopping()
++{
++	std::lock_guard<std::mutex> g(mtx);
++	return quit;
++}
++
++// Waits for fd in 200 ms steps that check quit: the destructor (a game or core
++// change on the main thread) is never held up by a slow server.
++static bool wait_fd(int fd, short ev, int ms, BsxNet *net, bool (BsxNet::*stop)())
++{
++	for (int t = 0; t < ms; t += 200)
++	{
++		if ((net->*stop)()) return false;
++		pollfd pf { fd, ev, 0 };
++		int r = poll(&pf, 1, 200);
++		if (r > 0) return true;
++		if (r < 0 && errno != EINTR) return false;
++	}
++	return false;
++}
++
++// HTTP/1.0 GET: the status code (200, 304, ...), -1 if the server did not answer.
++int BsxNet::get(const std::string &path, std::string *body)
++{
++	addrinfo hints {}, *res = nullptr;
++	hints.ai_family = AF_INET;
++	hints.ai_socktype = SOCK_STREAM;
++	char ps[8];
++	snprintf(ps, sizeof(ps), "%u", port);
++	if (getaddrinfo(host.c_str(), ps, &hints, &res) || !res) return -1;
++	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++	bool ok = fd >= 0;
++	if (ok && connect(fd, res->ai_addr, res->ai_addrlen) < 0)
++	{
++		int err = 0;
++		socklen_t el = sizeof(err);
++		ok = errno == EINPROGRESS && wait_fd(fd, POLLOUT, 3000, this, &BsxNet::stopping)
++		  && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) && !err;
++	}
++	freeaddrinfo(res);
++	std::string req = "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n";
++	for (size_t sent = 0; ok && sent < req.size(); )
++	{
++		ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
++		if (n > 0) sent += (size_t)n;
++		else if (n < 0 && errno == EAGAIN) ok = wait_fd(fd, POLLOUT, 5000, this, &BsxNet::stopping);
++		else ok = false;
++	}
++	std::string resp;
++	char buf[4096];
++	while (ok)
++	{
++		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
++		if (n == 0) break;
++		if (n < 0)
++		{
++			if (errno == EAGAIN || errno == EWOULDBLOCK) { ok = wait_fd(fd, POLLIN, 5000, this, &BsxNet::stopping); continue; }
++			ok = false;
++			break;
++		}
++		if (resp.size() + n > BODY_MAX) { ok = false; break; }
++		resp.append(buf, n);
++	}
++	if (fd >= 0) close(fd);
++	size_t hdr = resp.find("\r\n\r\n");
++	int code = 0;
++	if (!ok || hdr == std::string::npos || sscanf(resp.c_str(), "HTTP/1.%*d %d", &code) != 1) return -1;
++	*body = resp.substr(hdr + 4);
++	return code;
++}
++
++void BsxNet::run()
++{
++	int last = 0;   // the last outcome logged: 200/304 ok, else the failure
++	while (!stopping())
++	{
++		uint32_t have = version();
++		std::string body;
++		int code = get(path_key + "&v=" + std::to_string(have), &body);
++		uint32_t v = 0;
++		BsxFiles fresh;
++		if (code == 200 && bsx_parse(body, &v, &fresh))
++		{
++			std::lock_guard<std::mutex> g(mtx);
++			files.swap(fresh);
++			ver = v;
++			n_answers++;
++			printf("BS-X: broadcast version %u from the server (%zu files)\n", v, files.size());
++			last = 200;
++		}
++		else if (code == 304)
++		{
++			std::lock_guard<std::mutex> g(mtx);
++			n_answers++;
++			last = 200;
++		}
++		else if (code != last)
++		{
++			if (code == 200) printf("BS-X: the server's broadcast is not readable\n");
++			else if (code == 404) printf("BS-X: the server has no broadcast (bsx=off there)\n");
++			else if (code == 403) printf("BS-X: the server refused the key\n");
++			else if (code < 0) printf("BS-X: no answer from the server %s:%u\n", host.c_str(), port);
++			else printf("BS-X: the server answered %d\n", code);
++			last = code;
++		}
++		std::unique_lock<std::mutex> lk(mtx);
++		cv.wait_for(lk, std::chrono::milliseconds(interval_ms), [this] { return quit; });
++	}
++}
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+new file mode 100644
+index 0000000..9971453
+--- /dev/null
++++ b/support/snes/bsx_net.h
+@@ -0,0 +1,54 @@
++// Satellaview broadcast from the netplay server (SPEC 16.5).
++//
++// BsxNet asks the server's GET /bsx?key=<key>&v=<version> on its own thread,
++// every 30 s, and keeps the newest broadcast in memory: the same packet files
++// as a SatData folder (BSXhhhh-N.bin), which BsxFeed then cuts into frames
++// for the core exactly as from the SD card. The thread touches only its
++// socket and this store; the main thread reads the store (file()).
++#ifndef BSX_NET_H
++#define BSX_NET_H
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++// The /bsx body: "BSX1", version (u32), number of files (u16), then per file
++// the logical channel (u16), the packet number (u16), the length (u32) and the
++// bytes, little-endian. False for anything else (and then nothing is changed).
++typedef std::map<uint32_t, std::vector<uint8_t>> BsxFiles;   // key: lci << 16 | n
++bool bsx_parse(const std::string &body, uint32_t *version, BsxFiles *files);
++inline uint32_t bsx_file_key(uint16_t lci, int n) { return (uint32_t)lci << 16 | (uint16_t)n; }
++
++class BsxNet {
++public:
++	static const size_t BODY_MAX = (4 << 20) + 4096;
++
++	BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms = 30000);
++	~BsxNet();                       // stops and joins the thread
++
++	uint32_t version();              // 0 until the first broadcast has arrived
++	bool file(uint16_t lci, int n, std::vector<uint8_t> &out);
++	unsigned answers();              // 200 and 304 answers so far (tests)
++
++private:
++	std::string host, path_key;
++	uint16_t port;
++	unsigned interval_ms;
++	std::mutex mtx;
++	std::condition_variable cv;
++	bool quit = false;
++	uint32_t ver = 0;
++	unsigned n_answers = 0;
++	BsxFiles files;
++	std::thread thr;
++	void run();
++	int get(const std::string &path, std::string *body);
++	bool stopping();
++};
++
++#endif
+-- 
+2.43.0
+

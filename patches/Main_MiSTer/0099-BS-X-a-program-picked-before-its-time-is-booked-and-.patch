@@ -1,0 +1,158 @@
+From eac37a9b870688ddb2d3f9c55891d9fc01cef1c3 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Thu, 26 Nov 2026 22:50:10 +0100
+Subject: [PATCH 099/106] BS-X: a program picked before its time is booked and
+ fetched when the broadcast's clock reaches its start
+---
+ support/netplay/test/test_bsx_program.cpp |  4 +++
+ support/snes/bsx.cpp                      | 43 +++++++++++++++++++++++
+ support/snes/bsx_program.cpp              | 11 ++++--
+ support/snes/bsx_program.h                |  2 ++
+ 4 files changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_program.cpp b/support/netplay/test/test_bsx_program.cpp
+index bec7d00..f778a6e 100644
+--- a/support/netplay/test/test_bsx_program.cpp
++++ b/support/netplay/test/test_bsx_program.cpp
+@@ -318,6 +318,10 @@ static void test_server(const char *bin)
+ 	{
+ 		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
+ 		CHECK(wait_done(g, 10000) == BsxProgramGet::FAILED && g.message().find("off the air") != std::string::npos, "off the air: %s", g.message().c_str());
++		// its next start (bsx.cpp books it): 12 hours from now, not in the message
++		long long now_ms = (long long)time(nullptr) * 1000, at = g.on_at();
++		CHECK(at > now_ms + 11 * 3600 * 1000LL && at < now_ms + 13 * 3600 * 1000LL && g.message().find('(') == std::string::npos,
++		      "off the air: its start %lld (now %lld), %s", at, now_ms, g.message().c_str());
+ 	}
+ 	kill(srv, SIGTERM);
+ 	waitpid(srv, nullptr, 0);
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 7c2482f..2052dab 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -38,6 +38,12 @@ static BsxFeed *feed;
+ static BsxNet *net;
+ static BsxProgramGet *prog;    // a program of the broadcast list being fetched (bsx_program.cpp)
+ static std::string prog_id;    // its id
++static std::string prog_game;  // its folder (the room index's game, _ for spaces)
++// a program booked (picked before its time, in a building or Home's "Receive
++// Program"): fetched when the broadcast's clock comes to its start (ROADMAP
++// 5d P6), as long as the BS-X runs
++static std::string booked_id, booked_game;
++static long long booked_at;    // its start (unix ms, the server's clock)
+ static std::string net_host, net_key;   // the server the broadcast comes from
+ static uint16_t net_port;
+ static unsigned long prog_shown;        // when its progress was last shown
+@@ -142,6 +148,7 @@ void snes_bsx_init(const char *name)
+ 	DBG("init %s", name ? name : "-");
+ 	// a game loaded while a program was being fetched: that one is not started
+ 	// (what it has fetched stays for next time)
++	booked_id.clear();   // (a booking is for the BS-X that runs)
+ 	delete prog;
+ 	prog = nullptr;
+ 	delete feed;
+@@ -227,6 +234,7 @@ static bool matchmaker(uint16_t ch)
+ 		if (prog && prog_id == r.md5 && prog->state() == BsxProgramGet::RUNNING) return false;   // (picked again: it goes on)
+ 		delete prog;
+ 		prog_id = r.md5;
++		prog_game = r.game;
+ 		prog = new BsxProgramGet(net_host, net_port, net_key, r.md5, getFullPath(HomeDir()));
+ 		prog_shown = 0;
+ 		printf("BS-X: getting the program %s (%s)\n", r.md5.c_str(), r.game.c_str());
+@@ -301,6 +309,22 @@ static bool bsx_program_poll()
+ 		return false;
+ 	case BsxProgramGet::FAILED:
+ 		printf("BS-X: the program: %s\n", prog->message().c_str());
++		if (prog->on_at() > 0)
++		{
++			// off the air now, on later: booked, started then
++			booked_id = prog_id;
++			booked_game = prog_game;
++			booked_at = prog->on_at();
++			std::string name = booked_game;
++			for (auto &c : name) if (c == '_') c = ' ';
++			std::string m = prog->message();   // "That program is off the air now:\non Thu 23:52."
++			size_t k = m.find(":\n");
++			std::string msg = "Booked: " + name.substr(0, 28) + "\n" + (k == std::string::npos ? std::string() : m.substr(k + 2) + "\n") +
++			                  "It starts by itself then\n(keep the BS-X on).";
++			printf("BS-X: booked %s for %lld\n", booked_id.c_str(), booked_at);
++			Info(msg.c_str(), 6000);
++			break;
++		}
+ 		Info(prog->message().c_str(), 5000);
+ 		break;
+ 	case BsxProgramGet::READY:
+@@ -334,8 +358,27 @@ bool snes_bsx_rtc(time_t now, struct tm *tm)
+ 	return true;
+ }
+ 
++// the booked program's time: its fetch starts (the server's clock when known)
++static void bsx_booked_poll()
++{
++	if (booked_id.empty() || prog || net_host.empty()) return;
++	long long now = (long long)time(nullptr) * 1000, skew;
++	int off;
++	unsigned serial;
++	if (net && net->clock(&skew, &off, &serial)) now += skew;
++	if (now < booked_at) return;
++	printf("BS-X: the booked program %s is on: getting it\n", booked_id.c_str());
++	prog_id = booked_id;
++	prog_game = booked_game;
++	prog = new BsxProgramGet(net_host, net_port, net_key, booked_id, getFullPath(HomeDir()));
++	prog_shown = 0;
++	booked_id.clear();
++	Info("The booked program is on:\ngetting it...", 3000);
++}
++
+ void snes_bsx_poll()
+ {
++	bsx_booked_poll();
+ 	// the broadcast's clock known or moved: the core's RTC at once (else the
+ 	// next minute's)
+ 	{
+diff --git a/support/snes/bsx_program.cpp b/support/snes/bsx_program.cpp
+index 9f05e78..ce04317 100644
+--- a/support/snes/bsx_program.cpp
++++ b/support/snes/bsx_program.cpp
+@@ -383,10 +383,17 @@ void BsxProgramGet::run()
+ 	if (stop_) return fail("Stopped.");
+ 	if (code == 403 && body.find("off the air") != std::string::npos)
+ 	{
+-		// "off the air: on Sun 18:00"
++		// "off the air: on Sun 18:00 (<its start in unix ms>)": booked by bsx.cpp
+ 		size_t on = body.find(": on ");
+-		std::string when = on == std::string::npos ? "" : body.substr(on + 2, 40);
++		std::string when = on == std::string::npos ? "" : body.substr(on + 2, 60);
+ 		while (!when.empty() && (when.back() == '\n' || when.back() == '\r')) when.pop_back();
++		size_t br = when.find(" (");
++		if (br != std::string::npos)
++		{
++			long long ms = strtoll(when.c_str() + br + 2, nullptr, 10);
++			if (ms > 1577836800000LL && ms < 32503680000000LL) on_at_ = ms;
++			when.resize(br);
++		}
+ 		return fail("That program is off the air now" + (when.empty() ? std::string(".") : ":\n" + when + "."));
+ 	}
+ 	if (code == 403 || code == 429) return fail("The server says no:\nkey= in netplay.ini?");
+diff --git a/support/snes/bsx_program.h b/support/snes/bsx_program.h
+index 99f2f91..d3db8f9 100644
+--- a/support/snes/bsx_program.h
++++ b/support/snes/bsx_program.h
+@@ -59,6 +59,7 @@ public:
+ 	~BsxProgramGet();                // stops and joins the thread (a .part stays for next time)
+ 	State state() const { return state_; }
+ 	std::string message();           // why it FAILED
++	long long on_at() const { return on_at_; }   // FAILED off the air: its next start (unix ms; 0 none)
+ 	std::string title();             // from the manifest ("" before it)
+ 	std::string game_path();         // the game file's full path, from READY
+ 	uint64_t done() const { return done_; }    // bytes in place (kept ones count)
+@@ -105,6 +106,7 @@ private:
+ 	std::atomic<bool> stop_{false};
+ 	std::atomic<uint64_t> done_{0}, total_{0}, need_{0};
+ 	std::atomic<unsigned> fetched_{0}, resumed_{0}, flushes_{0};
++	std::atomic<long long> on_at_{0};
+ 	std::mutex mu_;
+ 	std::string message_, title_, game_;
+ 	std::thread thread_;
+-- 
+2.43.0
+

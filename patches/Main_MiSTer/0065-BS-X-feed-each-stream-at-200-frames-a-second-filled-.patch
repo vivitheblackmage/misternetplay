@@ -1,0 +1,117 @@
+From bd441a447e3ab05b7225777a27a24cdd122f5d7b Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 12:39:11 +0100
+Subject: [PATCH 065/106] BS-X: feed each stream at 200 frames a second (filled
+ at once, a downloaded program often hung in the BIOS's sound handshake on the
+ MiSTer); debug log with /media/fat/bsx_debug
+---
+ support/snes/bsx.cpp | 56 ++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 4f49dbf..515c395 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -16,6 +16,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
+ #include <string>
+ #include "../../file_io.h"
+ #include "../../user_io.h"
+@@ -37,6 +38,22 @@ static uint16_t last_ch;       // stream 1's channel at the last poll (the match
+ static std::string satdir;
+ static uint64_t next_poll;
+ 
++// debug log (/tmp/bsx.log, line buffered) when /media/fat/bsx_debug exists:
++// channel changes, the packets of download channels, the feed's state and
++// the broadcast versions
++static FILE *dbg()
++{
++	static FILE *f;
++	static int on = -1;
++	if (on < 0) on = access("/media/fat/bsx_debug", F_OK) == 0;
++	if (on && !f) {
++		f = fopen("/tmp/bsx.log", "a");
++		if (f) setvbuf(f, nullptr, _IOLBF, 0);
++	}
++	return f;
++}
++#define DBG(...) do { if (FILE *f_ = dbg()) { fprintf(f_, "%llu ", (unsigned long long)(now_us() / 1000)); fprintf(f_, __VA_ARGS__); fputc('\n', f_); } } while (0)
++
+ static uint64_t now_us()
+ {
+ 	struct timespec ts;
+@@ -78,6 +95,7 @@ static bool is_bsx(const char *name)
+ 
+ void snes_bsx_init(const char *name)
+ {
++	DBG("init %s", name ? name : "-");
+ 	delete feed;
+ 	feed = nullptr;
+ 	delete net;
+@@ -177,6 +195,10 @@ void snes_bsx_poll()
+ 		set_feed(1);
+ 	}
+ 	if (!feed) return;
++	if (net) {
++		static uint32_t last_v;
++		if (net->version() != last_v) { last_v = net->version(); DBG("broadcast version %u", last_v); }
++	}
+ 	uint64_t now = now_us();
+ 	if (now < next_poll) return;
+ 	next_poll = now + 2000;
+@@ -188,17 +210,47 @@ void snes_bsx_poll()
+ 	BsxCoreState st;
+ 	st.ch[0] = w1 & 0x3FFF; st.gen[0] = w2 >> 8; st.free[0] = w2 & 0xFF;
+ 	st.ch[1] = w3 & 0x3FFF; st.gen[1] = w4 >> 8; st.free[1] = w4 & 0xFF;
+-	if (!(w1 & 0x8000)) set_feed(1);   // the core was reloaded under us: on again
++	{
++		static uint16_t lch[2] = {0xFFFF, 0xFFFF};
++		static uint8_t lgen[2];
++		for (int s = 0; s < 2; s++)
++			if (st.ch[s] != lch[s] || st.gen[s] != lgen[s]) {
++				DBG("stream %d channel %04X gen %u free %u", s + 1, st.ch[s], st.gen[s], st.free[s]);
++				lch[s] = st.ch[s];
++				lgen[s] = st.gen[s];
++			}
++	}
++	if (!(w1 & 0x8000)) { DBG("feed was off (core reset?): on again"); set_feed(1); }   // the core was reloaded under us: on again
+ 	if (from_net && st.ch[0] != last_ch)
+ 	{
+ 		last_ch = st.ch[0];
+ 		if (matchmaker(last_ch)) return;   // a game load started: nothing here is valid any more
+ 	}
+ 
++	// the broadcast's pace: PACE frames a second per stream. Filled as fast as
++	// the BIOS read (or at 1000 a second), a downloaded program often never
++	// started on the MiSTer: the BIOS hung in its sound handshake before it
++	// ($FE to the APU, waiting for $BBAA at $80:BC99) and showed no
++	// "Receiving" animation; at 200 a second it starts every time (2026-11-22)
++	static const double PACE = 200;
++	static uint64_t paced_at;
++	static double budget[2];
++	double add = paced_at ? (double)(now - paced_at) * PACE / 1000000.0 : 0;
++	paced_at = now;
+ 	for (int s = 0; s < 2; s++) {
+-		std::vector<uint8_t> b = feed->poll(st, s, now);
++		budget[s] += add;
++		if (budget[s] > 16) budget[s] = 16;
++		int allow = (int)budget[s];
++		if (allow <= 0) continue;
++		std::vector<uint8_t> b = feed->poll(st, s, now, allow);
++		if (b.size() >= 2) budget[s] -= (double)((b.size() - 2) / 23);
+ 		if (b.size() < 2) continue;
+ 		// byte 0 stream, byte 1 generation: the first 16-bit word {generation, stream} (SNES.sv)
++		if (st.ch[s] >= 0x0125) {
++			unsigned n = (unsigned)(b.size() - 2) / 23;
++			DBG("stream %d channel %04X file %d: %u frames (status %02X..%02X), free %u", s + 1, st.ch[s],
++			    feed->file_index(s), n, b[2], b[2 + (n - 1) * 23], st.free[s]);
++		}
+ 		if (b.size() & 1) b.push_back(0xFF);   // a part of a frame at the end is dropped by the core
+ 		user_io_set_index(BSX_INDEX);
+ 		user_io_set_download(1);
+-- 
+2.43.0
+

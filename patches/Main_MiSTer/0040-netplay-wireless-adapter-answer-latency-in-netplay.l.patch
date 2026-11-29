@@ -1,8 +1,8 @@
 From b7b8155fe4701fb63380bdb19af865600dd8bc89 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Thu, 12 Nov 2026 19:56:52 +0100
-Subject: [PATCH 40/42] netplay: wireless adapter answer latency in netplay.log
- (worst case per command, histogram every 10 s)
+Subject: [PATCH 040/106] netplay: wireless adapter answer latency in
+ netplay.log (worst case per command, histogram every 10 s)
 ---
  support/netplay/netplay.cpp     | 53 +++++++++++++++++++++++++++++++++
  support/netplay/rfu_mailbox.cpp |  1 +

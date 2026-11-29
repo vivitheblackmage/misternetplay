@@ -1,0 +1,239 @@
+From 2d9d4d8fa2a97838b03be06dc88088d76276473d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 22:17:27 +0100
+Subject: [PATCH 062/106] Matchmaker (6G G2): the BIOS tuning a room's file
+ channel loads that room's file from this core's _Netplay/Rooms (only rooms in
+ the server's index and netplay's lobby), so netplay joins; other cores' rooms
+ get a message; T3x room index
+---
+ support/netplay/netplay.cpp           | 18 ++++++++++++
+ support/netplay/netplay.h             |  2 ++
+ support/netplay/test/test_bsx_net.cpp | 21 ++++++++++++++
+ support/snes/bsx.cpp                  | 41 +++++++++++++++++++++++++++
+ support/snes/bsx_net.cpp              | 27 ++++++++++++++++++
+ support/snes/bsx_net.h                | 10 +++++++
+ 6 files changed, 119 insertions(+)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index e1c8c6b..fc314a5 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2285,6 +2285,24 @@ static bool in_rooms(const std::string &full)
+ 	return !rooms_dir.empty() && !full.compare(0, rooms_dir.size() + 1, rooms_dir + "/");
+ }
+ 
++// The matchmaker (support/snes/bsx.cpp, ROADMAP 6G): the game file of a room
++// in this core's _Netplay/Rooms, by the room's id. Loading it joins the room,
++// as picking it in the OSD does. False when the lobby does not list the room.
++bool netplay_room_file(const std::string &room_id, std::string *path)
++{
++	if (rooms_dir.empty() || room_id.empty()) return false;
++	std::lock_guard<std::mutex> g(lobby_mtx);
++	for (const auto &r : room_files)
++	{
++		if (r.second.id == room_id && !r.second.file1.empty())
++		{
++			*path = rooms_dir + "/" + r.first + "/" + r.second.file1;
++			return true;
++		}
++	}
++	return false;
++}
++
+ static bool room_of(const std::string &full, uint32_t seq, RoomFile *out)
+ {
+ 	if (!in_rooms(full)) return false;
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index 8476be1..9cbe070 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -23,6 +23,8 @@ bool netplay_take_file(const char *name, unsigned char index);   // user_io_file
+ // 2 the server's broadcast (host, port, key filled in)
+ #include <string>
+ int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key);
++// the matchmaker (ROADMAP 6G): this core's room file for a room id ("" none)
++bool netplay_room_file(const std::string &room_id, std::string *path);
+ bool netplay_neogeo_before(const char *name, int cd_en);
+ void netplay_neogeo_data(int index, uint32_t offset, const uint8_t *data, uint32_t len);
+ void netplay_neogeo_loaded(const char *name, int cd_en, uint32_t config);
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 32c2597..2924c57 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -161,9 +161,30 @@ static void test_server(const char *bin)
+ 	if (system(rm.c_str())) {}
+ }
+ 
++// The matchmaker's room index (ROADMAP 6G): only well-formed lines count.
++static void test_room_index()
++{
++	std::string text =
++		"0141 a1b2c3d4 SNES 00112233445566778899aabbccddeeff F-Zero_(USA).sfc\n"
++		"0142 c9d0e1f2 NES ffeeddccbbaa99887766554433221100 Kung_Fu.nes\n"
++		"0000 x1 SNES 00112233445566778899aabbccddeeff zero_lci.sfc\n"
++		"4000 x2 SNES 00112233445566778899aabbccddeeff big_lci.sfc\n"
++		"0143 x3 SNES 0011zz33445566778899aabbccddeeff bad_md5.sfc\n"
++		"0144 x4 SNES 00112233445566778899aabbccddeeff ../up.sfc\n"
++		"0145 x;5 SNES 00112233445566778899aabbccddeeff semicolon_id.sfc\n"
++		"0146 x6 SNES 00112233445566778899aabbccddeeff\n"
++		"garbage line\n";
++	BsxRooms r = bsx_room_index(text);
++	check(r.size() == 2, "room index: two good lines");
++	check(r.count(0x141) && r[0x141].id == "a1b2c3d4" && r[0x141].core == "SNES" && r[0x141].game == "F-Zero_(USA).sfc", "room index: SNES room");
++	check(r.count(0x142) && r[0x142].core == "NES", "room index: NES room");
++	check(bsx_room_index("").empty(), "room index: empty");
++}
++
+ int main()
+ {
+ 	test_parse();
++	test_room_index();
+ 	const char *srv = getenv("NP_BSX_SERVER");
+ 	struct stat sb;
+ 	if (srv && !stat(srv, &sb)) test_server(srv);
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 33d3815..4f49dbf 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -24,6 +24,7 @@
+ #include "bsx_feed.h"
+ #include "bsx_net.h"
+ #include "../netplay/netplay.h"
++#include "../../menu.h"
+ 
+ #define BSX_GET 0x50
+ #define BSX_SET 0x51
+@@ -32,6 +33,7 @@
+ static BsxFeed *feed;
+ static BsxNet *net;
+ static bool from_net;          // the feed reads the server's broadcast
++static uint16_t last_ch;       // stream 1's channel at the last poll (the matchmaker)
+ static std::string satdir;
+ static uint64_t next_poll;
+ 
+@@ -81,6 +83,7 @@ void snes_bsx_init(const char *name)
+ 	delete net;
+ 	net = nullptr;
+ 	from_net = false;
++	last_ch = 0;
+ 	satdir.clear();
+ 	if (!name || !is_bsx(name)) {
+ 		set_feed(0);
+@@ -128,6 +131,39 @@ void snes_bsx_init(const char *name)
+ 	set_feed(1);
+ }
+ 
++// The matchmaker (ROADMAP 6G): the BIOS tuned the channel of a room's file
++// ("download" in the rooms list). Only rooms in the server's index and in this
++// core's lobby (_Netplay/Rooms) are joined; the room file loads as if picked
++// in the OSD, and netplay joins. Returns true when a game load was started
++// (bsx state is gone then: snes_bsx_init ran for the new game).
++static bool matchmaker(uint16_t ch)
++{
++	std::vector<uint8_t> idx;
++	if (!net || !ch || !net->file(BSX_LCI_ROOMS, 0, idx)) return false;
++	BsxRooms rooms = bsx_room_index(std::string(idx.begin(), idx.end()));
++	auto it = rooms.find(ch);
++	if (it == rooms.end()) return false;
++	const BsxRoom &r = it->second;
++	char msg[160];
++	if (strcasecmp(r.core.c_str(), "SNES"))
++	{
++		snprintf(msg, sizeof(msg), "That room is a %s game:\njoin it from the %s netplay core.", r.core.c_str(), r.core.c_str());
++		Info(msg, 4000);
++		return false;
++	}
++	std::string path;
++	if (!netplay_room_file(r.id, &path))
++	{
++		Info("That room is gone.", 3000);
++		return false;
++	}
++	printf("BS-X: joining room %s (%s)\n", r.id.c_str(), path.c_str());
++	snprintf(msg, sizeof(msg), "Joining the room...");
++	Info(msg, 2000);
++	user_io_file_tx(path.c_str(), 1, 0, 0, 0);
++	return true;
++}
++
+ void snes_bsx_poll()
+ {
+ 	// the server's first broadcast: from now on the feed reads it
+@@ -153,6 +189,11 @@ void snes_bsx_poll()
+ 	st.ch[0] = w1 & 0x3FFF; st.gen[0] = w2 >> 8; st.free[0] = w2 & 0xFF;
+ 	st.ch[1] = w3 & 0x3FFF; st.gen[1] = w4 >> 8; st.free[1] = w4 & 0xFF;
+ 	if (!(w1 & 0x8000)) set_feed(1);   // the core was reloaded under us: on again
++	if (from_net && st.ch[0] != last_ch)
++	{
++		last_ch = st.ch[0];
++		if (matchmaker(last_ch)) return;   // a game load started: nothing here is valid any more
++	}
+ 
+ 	for (int s = 0; s < 2; s++) {
+ 		std::vector<uint8_t> b = feed->poll(st, s, now);
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 25bbe01..8865e02 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -2,10 +2,37 @@
+ #include "bsx_net.h"
+ #include "../netplay/http_req.h"
+ 
++#include <ctype.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <chrono>
+ 
++BsxRooms bsx_room_index(const std::string &text)
++{
++	BsxRooms out;
++	size_t pos = 0;
++	while (pos < text.size() && out.size() < 255)
++	{
++		size_t end = text.find('\n', pos);
++		if (end == std::string::npos) end = text.size();
++		std::string line = text.substr(pos, end - pos);
++		pos = end + 1;
++		char lci_s[8], id[40], core[16], md5[40], game[256];
++		if (line.size() > 400 || sscanf(line.c_str(), "%7s %39s %15s %39s %255s", lci_s, id, core, md5, game) != 5) continue;
++		char *e = nullptr;
++		unsigned long lci = strtoul(lci_s, &e, 16);
++		if (*e || !lci || lci > 0x3FFF) continue;
++		bool ok = strlen(md5) == 32;
++		for (const char *p = md5; ok && *p; p++) ok = isxdigit((unsigned char)*p);
++		for (const char *p = id; ok && *p; p++) ok = isalnum((unsigned char)*p);
++		for (const char *p = core; ok && *p; p++) ok = isalnum((unsigned char)*p);
++		if (!ok || strchr(game, '/') || !strcmp(game, "..")) continue;
++		out[(uint16_t)lci] = BsxRoom{id, core, md5, game};
++	}
++	return out;
++}
++
+ static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+ static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+ 
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index 09ad54f..c7a8866 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -24,6 +24,16 @@ typedef std::map<uint32_t, std::vector<uint8_t>> BsxFiles;   // key: lci << 16 |
+ bool bsx_parse(const std::string &body, uint32_t *version, BsxFiles *files);
+ inline uint32_t bsx_file_key(uint16_t lci, int n) { return (uint32_t)lci << 16 | (uint16_t)n; }
+ 
++// The matchmaker (ROADMAP 6G): the broadcast's room index (logical channel
++// 0xFFFF, above the 14 bits the BIOS tunes): "LCI id core md5 game" per line.
++// A room is picked when the BIOS tunes its file's channel.
++static const uint16_t BSX_LCI_ROOMS = 0xFFFF;
++struct BsxRoom { std::string id, core, md5, game; };
++typedef std::map<uint16_t, BsxRoom> BsxRooms;
++// lines that do not fit (hex LCI 1-3FFF, an id of letters and digits, a core
++// name, 32 hex digits, a game name) are skipped
++BsxRooms bsx_room_index(const std::string &text);
++
+ class BsxNet {
+ public:
+ 	static const size_t BODY_MAX = (4 << 20) + 4096;
+-- 
+2.43.0
+

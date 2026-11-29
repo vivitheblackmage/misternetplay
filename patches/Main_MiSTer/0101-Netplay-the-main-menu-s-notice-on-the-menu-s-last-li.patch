@@ -1,0 +1,122 @@
+From af265405af1b0858e70b451b3f4d097159687561 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 28 Nov 2026 12:09:38 +0100
+Subject: [PATCH 101/106] Netplay: the main menu's notice on the menu's last
+ lines while it shows; the box only while it is hidden, the OSD's key routing
+ put back after it (the controller stopped reaching the menu)
+---
+ menu.cpp | 78 +++++++++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 58 insertions(+), 20 deletions(-)
+
+diff --git a/menu.cpp b/menu.cpp
+index 563cbaa..9b81b7f 100644
+--- a/menu.cpp
++++ b/menu.cpp
+@@ -45,6 +45,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ #include <bluetooth.h>
+ #include <hci.h>
+ #include <hci_lib.h>
++#include <string>
++#include <vector>
+ 
+ #include "file_io.h"
+ #include "osd.h"
+@@ -1119,39 +1121,75 @@ static void *close_pipe_async(void *arg)
+ 	return NULL;
+ }
+ 
+-// netplay (ROADMAP 6N, part 3): a room that opened shows top left in the main
+-// menu for 5 s, in the box Info() draws, when the menu rests: no key for 3 s in
+-// its core list, or the menu hidden after osd_timeout. A key, or the time,
+-// gives the menu back, drawn again (the box drew over its lines). The rooms
+-// and the notify= switch are support/netplay's (netplay_menu_notice).
++// netplay (ROADMAP 6N, part 3): a room that opened shows in the main menu for
++// 5 s when the menu rests (no key for 3 s in its core list): while the menu
++// shows, on its last lines, inverted, so the menu stays where it is and keeps
++// the controller; while it is hidden after osd_timeout, in the box Info()
++// draws (top left), and after it the OSD's key routing as it was (InfoEnable
++// gives the keys to the core: the menu would no longer hear the controller).
++// A key, or the time, ends it and the list is drawn again. The rooms and the
++// notify= switch are support/netplay's (netplay_menu_notice).
+ static bool menu_osd_shown = true;   // the main menu shows (not hidden after osd_timeout)
+ 
+ static void netplay_notice_ui(uint32_t key)
+ {
+ 	static unsigned long last_key = 0, until = 0;
+-	static bool showing = false, redraw = false;
++	static int showing = 0;              // 1 on the menu's lines, 2 in the box
++	static char keys_to_osd = 0;         // the OSD's key routing before the box
+ 	if (key) last_key = GetTimer(0);
+ 	if (showing && (key || CheckTimer(until)))
+ 	{
+-		showing = false;
+-		OsdMenuCtl(menu_osd_shown ? 1 : 0);   // the menu as it was (a key has woken a hidden one)
+-		redraw = true;
+-	}
+-	if (redraw && menu_osd_shown && menustate == MENU_FILE_SELECT2)
+-	{
+-		redraw = false;
+-		menustate = MENU_FILE_SELECT1;         // its title and list again
++		if (showing == 2)
++		{
++			OsdMenuCtl(menu_osd_shown ? 1 : 0);   // the menu as it was (a key has woken a hidden one)
++			user_io_osd_key_enable(keys_to_osd);  // and the controller to it again
++		}
++		showing = 0;
++		if (menustate == MENU_FILE_SELECT2) menustate = MENU_FILE_SELECT1;   // its title and list again
++		return;
+ 	}
+ 	if (showing || menustate != MENU_FILE_SELECT2 || !CheckTimer(last_key + 3000)) return;
+ 	char text[160];
+ 	if (!netplay_menu_notice(text, sizeof(text))) return;
+-	int w = 0, h = 0;
+-	OSD_PrintInfo(text, &w, &h, 1);
+-	InfoEnable(20, (cfg.direct_video && get_vga_fb()) ? 30 : 10, w, h);   // where Info() puts it
+-	OsdUpdate();
++	if (menu_osd_shown)
++	{
++		// its lines, each wrapped at a word to the list's width, at the bottom
++		const int width = 28;
++		std::vector<std::string> lines;
++		for (char *line = strtok(text, "\n"); line; line = strtok(nullptr, "\n"))
++		{
++			std::string l = line;
++			while ((int)l.size() > width)
++			{
++				size_t cut = l.rfind(' ', width);
++				if (cut == std::string::npos || cut == 0) cut = width;
++				lines.push_back(l.substr(0, cut));
++				l = l.substr(cut + (l[cut] == ' ' ? 1 : 0));
++			}
++			lines.push_back(l);
++		}
++		int size = OsdGetSize(), n = (int)lines.size();
++		if (n > 4) n = 4;
++		OsdWrite(size - n - 1, "", 0, 0);
++		for (int k = 0; k < n; k++)
++		{
++			char out[40];
++			snprintf(out, sizeof(out), " %s", lines[k].c_str());
++			OsdWrite(size - n + k, out, 1, 0);
++		}
++		OsdUpdate();
++		showing = 1;
++	}
++	else
++	{
++		int w = 0, h = 0;
++		keys_to_osd = user_io_osd_is_visible();
++		OSD_PrintInfo(text, &w, &h, 1);
++		InfoEnable(20, (cfg.direct_video && get_vga_fb()) ? 30 : 10, w, h);   // where Info() puts it
++		OsdUpdate();
++		showing = 2;
++	}
+ 	until = GetTimer(5000);
+-	showing = true;
+-	redraw = true;
+ }
+ 
+ void HandleUI(void)
+-- 
+2.43.0
+

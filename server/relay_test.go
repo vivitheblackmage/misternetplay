@@ -45,7 +45,7 @@ func TestJoinWithoutRoom(t *testing.T) {
 	r = newRelay(testKey, nil)
 	reg(t, r, addr(1), "aaaaaaaa", "host", md5A)
 	reg(t, r, addr(3), "bbbbbbbb", "host", md5A)
-	if got := reg(t, r, addr(2), "*", "join", md5A); got != "ERR 2 rooms with this game: pick one" {
+	if got := reg(t, r, addr(2), "*", "join", md5A); got != "ERR\t2 rooms with this game: pick one" {
 		t.Fatalf("join, two rooms: %q", got)
 	}
 	// ... but a picked room works
@@ -64,7 +64,7 @@ func TestJoinWithoutRoom(t *testing.T) {
 	// no room with the game
 	r = newRelay(testKey, nil)
 	reg(t, r, addr(3), "bbbbbbbb", "host", md5B)
-	if got := reg(t, r, addr(2), "*", "join", md5A); got != "ERR no room with this game" {
+	if got := reg(t, r, addr(2), "*", "join", md5A); got != "ERR\tno room with this game" {
 		t.Fatalf("join, no room: %q", got)
 	}
 }
@@ -91,7 +91,7 @@ func TestGBAAnyGame(t *testing.T) {
 	// other cores still need the same game
 	r = newRelay(testKey, nil)
 	regCore(t, r, addr(1), "aaaaaaaa", "host", md5A, "NES")
-	if got := regCore(t, r, addr(2), "aaaaaaaa", "join", md5B, "NES"); got != "ERR not the room's game" {
+	if got := regCore(t, r, addr(2), "aaaaaaaa", "join", md5B, "NES"); got != "ERR\tnot the room's game" {
 		t.Fatalf("NES join with another game: %q", got)
 	}
 }

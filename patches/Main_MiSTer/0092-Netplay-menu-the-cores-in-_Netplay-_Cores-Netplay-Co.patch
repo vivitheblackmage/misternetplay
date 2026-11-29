@@ -1,0 +1,233 @@
+From 27713d7d30a7aa0cda36db862136b934d574fe9d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 19:28:12 +0100
+Subject: [PATCH 092/106] Netplay menu: the cores in _Netplay/_Cores (Netplay >
+ Cores), else in _Netplay as v0.7 had them; the MGLs name the folder the core
+ was found in
+---
+ support/netplay/menu_mgl.cpp           |  4 +--
+ support/netplay/menu_mgl.h             |  6 ++--
+ support/netplay/netplay.cpp            | 38 +++++++++++++++++++-------
+ support/netplay/netplay.h              |  3 +-
+ support/netplay/test/run_udp_test.sh   |  4 +++
+ support/netplay/test/test_menu_mgl.cpp |  8 ++++--
+ support/netplay/test/udp_harness.cpp   |  6 ++--
+ support/snes/bsx.cpp                   |  2 +-
+ 8 files changed, 50 insertions(+), 21 deletions(-)
+
+diff --git a/support/netplay/menu_mgl.cpp b/support/netplay/menu_mgl.cpp
+index 71fa91a..7e5aaa6 100644
+--- a/support/netplay/menu_mgl.cpp
++++ b/support/netplay/menu_mgl.cpp
+@@ -25,11 +25,11 @@ static bool hex_id(const std::string &s)
+ 	return true;
+ }
+ 
+-std::string mgl_text(const MenuSystem &s, const char *kind, const std::string &id)
++std::string mgl_text(const MenuSystem &s, const char *kind, const std::string &id, const std::string &folder)
+ {
+ 	// (the id is hex, the rest ours: nothing here needs escaping)
+ 	return std::string("<mistergamedescription>\n"
+-	                   "\t<rbf>_Netplay/") + s.rbf + "</rbf>\n"
++	                   "\t<rbf>") + folder + "/" + s.rbf + "</rbf>\n"
+ 	       "\t<netplay kind=\"" + kind + "\" id=\"" + id + "\"/>\n"
+ 	       "</mistergamedescription>\n";
+ }
+diff --git a/support/netplay/menu_mgl.h b/support/netplay/menu_mgl.h
+index bb5e4bd..c55600c 100644
+--- a/support/netplay/menu_mgl.h
++++ b/support/netplay/menu_mgl.h
+@@ -29,8 +29,10 @@ extern const int MENU_SYSTEM_COUNT;
+ const MenuSystem *menu_system(const std::string &core);
+ 
+ // mgl_text: the MGL for a game to host (kind "game", id its md5) or a room to
+-// join (kind "room", id the room's): the netplay core and our element.
+-std::string mgl_text(const MenuSystem &s, const char *kind, const std::string &id);
++// join (kind "room", id the room's): the netplay core in folder (from the SD
++// card's root: "_Netplay/_Cores", or "_Netplay" on an older install) and our
++// element.
++std::string mgl_text(const MenuSystem &s, const char *kind, const std::string &id, const std::string &folder);
+ 
+ // mgl_netplay: our element of an MGL's text: the kind ("game" or "room") and
+ // the id (hex digits, at most 64). False when there is none or it is not ours.
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 69bc8a3..3a75f1a 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2302,19 +2302,22 @@ static void update_rooms(const std::string &list)
+ // The menu's Host and Join (ROADMAP 6N; menu_mgl.h): RAM folders in _Netplay,
+ // kept by the menu lobby while the main menu shows. Host has a folder per
+ // system with an MGL per server game, Join an MGL per waiting room; only the
+-// systems whose netplay core is in _Netplay. Picking one loads that core, and
++// systems whose netplay core is in _Netplay/_Cores (or in _Netplay, as an
++// older install has it: newest_core). Picking one loads that core, and
+ // its Main does the rest (menu_go, then bsx_go_poll). Nothing on the SD card
+ // but the two empty folders.
+ 
+ static std::string menu_host_dir, menu_join_dir;   // full paths; "" when not kept
+-static bool        menu_has[8];                     // MENU_SYSTEMS whose core is in _Netplay
++static bool        menu_has[8];                     // MENU_SYSTEMS whose core is there
++static std::string menu_dir[8];                     // the folder its core is in (newest_core)
+ static uint64_t    menu_host_at = 0;                // when the server's games were asked for
+ 
+-// newest_core: the newest netplay core whose file name begins with rbf ("_",
+-// a date, ".rbf"), as an MGL's <rbf> takes it: the largest name ("" none).
+-static std::string newest_core(const char *rbf)
++// newest_in: the newest netplay core in dir (from the SD card's root) whose
++// file name begins with rbf ("_", a date, ".rbf"), as an MGL's <rbf> takes
++// it: the largest name ("" none).
++static std::string newest_in(const char *in, const char *rbf)
+ {
+-	std::string dir = std::string(getRootDir()) + "/_Netplay", best;
++	std::string dir = std::string(getRootDir()) + "/" + in, best;
+ 	size_t n = strlen(rbf);
+ 	if (DIR *d = opendir(dir.c_str()))
+ 	{
+@@ -2330,6 +2333,21 @@ static std::string newest_core(const char *rbf)
+ 	return best;
+ }
+ 
++// newest_core: the newest netplay core in _Netplay/_Cores (the cores' place
++// since the menu's Netplay has Host and Join), else in _Netplay (an older
++// install): its path from the root, and its folder ("" none).
++static std::string newest_core(const char *rbf, std::string *folder = nullptr)
++{
++	for (const char *dir : { "_Netplay/_Cores", "_Netplay" })
++	{
++		std::string f = newest_in(dir, rbf);
++		if (f.empty()) continue;
++		if (folder) *folder = dir;
++		return std::string(dir) + "/" + f;
++	}
++	return "";
++}
++
+ static bool ram_folder(const std::string &dir, const char *opts)
+ {
+ 	mkdir(dir.c_str(), 0755);
+@@ -2377,7 +2395,7 @@ static void menu_folders_start()
+ {
+ 	std::string base = std::string(getRootDir()) + "/_Netplay";
+ 	bool any = false;
+-	for (int i = 0; i < MENU_SYSTEM_COUNT && i < 8; i++) any |= menu_has[i] = !newest_core(MENU_SYSTEMS[i].rbf).empty();
++	for (int i = 0; i < MENU_SYSTEM_COUNT && i < 8; i++) any |= menu_has[i] = !newest_core(MENU_SYSTEMS[i].rbf, &menu_dir[i]).empty();
+ 	menu_host_dir.clear();
+ 	menu_join_dir.clear();
+ 	if (!any) return;
+@@ -2505,7 +2523,7 @@ static void menu_host_update(const std::string &key)
+ 			std::string file = clean_file(name, 70);
+ 			if (file.empty()) file = "game";
+ 			for (int k = 2; c->want->count(file + ".mgl") && k < 100; k++) file = clean_file(name, 64) + " (" + std::to_string(k) + ")";
+-			(*c->want)[file + ".mgl"] = mgl_text(*c->s, "game", lower(md5));
++			(*c->want)[file + ".mgl"] = mgl_text(*c->s, "game", lower(md5), menu_dir[c->s - MENU_SYSTEMS]);
+ 		}, &ctx);
+ 		write_folder(menu_host_dir + "/" + s.folder, want);
+ 	}
+@@ -2543,7 +2561,7 @@ static void menu_join_update(const std::string &list)
+ 		std::string label = std::string(*nm ? nm : "player") + " - " + game + " (" + s->label + ")";
+ 		std::string file = clean_file(label, 70);
+ 		for (int n = 2; want.count(file + ".mgl") && n < 100; n++) file = clean_file(label, 64) + " (" + std::to_string(n) + ")";
+-		want[file + ".mgl"] = mgl_text(*s, "room", lower(f[0]));
++		want[file + ".mgl"] = mgl_text(*s, "room", lower(f[0]), menu_dir[s - MENU_SYSTEMS]);
+ 		news.push_back({ f[0], std::string(*nm ? nm : "player") + " hosts " + game + " (" + s->label + ")\nNetplay > Join" });
+ 	}
+ 	want[notify_on ? MENU_NOTICES_ON : MENU_NOTICES_OFF] = mgl_notices_text();
+@@ -2743,7 +2761,7 @@ bool netplay_start_core(const std::string &core, const std::string &kind, const
+ 	fprintf(f, "%s %s\n", kind.c_str(), id.c_str());
+ 	fclose(f);
+ 	printf("BS-X: starting %s for %s %s\n", best.c_str(), kind.c_str(), id.c_str());
+-	fpga_load_rbf(("_Netplay/" + best).c_str());
++	fpga_load_rbf(best.c_str());
+ 	return true;
+ }
+ 
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index 4b7b717..11e2d5e 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -27,7 +27,8 @@ int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key, std:
+ bool netplay_room_file(const std::string &room_id, std::string *path);
+ // From the BS-X town (ROADMAP 6G): a server game by md5 (its file in the lobby's
+ // "Server games"), and another core started for a server game ("game", md5)
+-// or a room ("room", id): the core's newest _Netplay/<core>_netplay_*.rbf is
++// or a room ("room", id): the core's newest <core>_netplay_*.rbf in
++// _Netplay/_Cores (else in _Netplay, an older install) is
+ // loaded, and the Main that runs with it loads the game or joins the room
+ // once its lobby has it (/tmp/np_bsx_go). False: no such core.
+ bool netplay_server_game(const std::string &md5, std::string *path);
+diff --git a/support/netplay/test/run_udp_test.sh b/support/netplay/test/run_udp_test.sh
+index 2e323d9..d055c87 100755
+--- a/support/netplay/test/run_udp_test.sh
++++ b/support/netplay/test/run_udp_test.sh
+@@ -83,6 +83,10 @@ ok=0
+ if [ $ok -eq 1 ] && [ -n "${NP_MATCHMAKER:-}" ]; then
+ 	grep -q "picked _Netplay/_Host/" "$tmp/host.log" || { echo "host: did not pick in Netplay > Host"; ok=0; }
+ 	grep -q "picked _Netplay/_Join/.*Host - " "$tmp/join.log" || { echo "join: did not pick the host's room in Netplay > Join"; ok=0; }
++	# the MGLs name the core where it is: _Netplay/_Cores, or _Netplay on an older install (the Game Boy run)
++	coredir="_Netplay/_Cores/"
++	[ "${NP_SYSTEM:-}" = gb2p ] && coredir="_Netplay/GAMEBOY2P"
++	grep -q "<rbf>$coredir" "$tmp/host.log" && grep -q "<rbf>$coredir" "$tmp/join.log" || { echo "the MGLs do not name the core in $coredir"; ok=0; }
+ 	for side in host join; do
+ 		grep -q "the pick loads" "$tmp/$side.log" || { echo "$side: the pick's Main loaded nothing"; ok=0; }
+ 	done
+diff --git a/support/netplay/test/test_menu_mgl.cpp b/support/netplay/test/test_menu_mgl.cpp
+index 9ea2df4..fe5fde1 100644
+--- a/support/netplay/test/test_menu_mgl.cpp
++++ b/support/netplay/test/test_menu_mgl.cpp
+@@ -14,13 +14,15 @@ int main()
+ 	CHECK(gb && std::string(gb->rbf) == "GAMEBOY2P_netplay" && gb->folder[0] == '_', "gb2p");
+ 	CHECK(!menu_system("GBA") && !menu_system("JTBUBL") && !menu_system(""), "not listed");
+ 
+-	std::string t = mgl_text(*nes, "room", "a1b2c3d4");
+-	CHECK(t.find("<mistergamedescription>") == 0 && t.find("<rbf>_Netplay/NES_netplay</rbf>") != std::string::npos &&
++	std::string t = mgl_text(*nes, "room", "a1b2c3d4", "_Netplay/_Cores");
++	CHECK(t.find("<mistergamedescription>") == 0 && t.find("<rbf>_Netplay/_Cores/NES_netplay</rbf>") != std::string::npos &&
+ 	      t.find("<netplay kind=\"room\" id=\"a1b2c3d4\"/>") != std::string::npos, "room MGL: %s", t.c_str());
+ 	std::string kind, id;
+ 	CHECK(mgl_netplay(t, &kind, &id) && kind == "room" && id == "a1b2c3d4", "room back: %s %s", kind.c_str(), id.c_str());
+ 	std::string md5 = "0123456789abcdef0123456789abcdef";
+-	CHECK(mgl_netplay(mgl_text(*gb, "game", md5), &kind, &id) && kind == "game" && id == md5, "game back");
++	std::string g = mgl_text(*gb, "game", md5, "_Netplay");      // an older install: the cores in _Netplay
++	CHECK(g.find("<rbf>_Netplay/GAMEBOY2P_netplay</rbf>") != std::string::npos && mgl_netplay(g, &kind, &id) && kind == "game" && id == md5,
++	      "game back");
+ 
+ 	// not ours, or not well formed: nothing
+ 	const char *bad[] = {
+diff --git a/support/netplay/test/udp_harness.cpp b/support/netplay/test/udp_harness.cpp
+index dda9f00..729d945 100644
+--- a/support/netplay/test/udp_harness.cpp
++++ b/support/netplay/test/udp_harness.cpp
+@@ -967,13 +967,15 @@ static int run_plain(const char *ext)
+ }
+ 
+ // NP_MATCHMAKER (ROADMAP 6N): the main menu's Netplay > Host and Join. The
+-// netplay core is in _Netplay; the menu's lobby fills the RAM folders; the
++// netplay core is in _Netplay/_Cores (Game Boy: in _Netplay, as an older
++// install has it); the menu's lobby fills the RAM folders; the
+ // host picks Host > <system> > game, the join the host's room in Join. Out:
+ // the MGL picked (its path under the SD card's root).
+ static bool menu_pick(bool host, std::string *out)
+ {
+ 	const char *rbf = gb2p ? "GAMEBOY2P_netplay" : snes ? "SNES_netplay" : "NES_netplay";
+-	std::string cores = getFullPath("_Netplay");
++	mkdir(getFullPath("_Netplay"), 0755);
++	std::string cores = getFullPath(gb2p ? "_Netplay" : "_Netplay/_Cores");
+ 	mkdir(cores.c_str(), 0755);
+ 	if (FILE *c = fopen((cores + "/" + rbf + "_20261121.rbf").c_str(), "wb")) fclose(c);
+ 	menu_mode = true;
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 9909c74..2a305e0 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -225,7 +225,7 @@ static bool matchmaker(uint16_t ch)
+ 		snprintf(msg, sizeof(msg), "Starting the %s core...", r.core.c_str());
+ 		Info(msg, 2000);
+ 		if (netplay_start_core(r.core, "game", r.md5)) return true;
+-		snprintf(msg, sizeof(msg), "No %s netplay core in _Netplay.", r.core.c_str());
++		snprintf(msg, sizeof(msg), "No %s netplay core\nin Netplay > Cores.", r.core.c_str());
+ 		Info(msg, 4000);
+ 		return false;
+ 	}
+-- 
+2.43.0
+

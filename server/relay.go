@@ -41,6 +41,7 @@ type member struct {
 	seen  time.Time
 	name  string
 	local string // the client's own idea of its address (LAN)
+	card  string // its member number when its REG had a good ticket (the history follows the card)
 }
 
 func (m *member) live(now time.Time) bool { return m.addr != nil && now.Sub(m.seen) < peerTimeout }
@@ -51,6 +52,8 @@ type room struct {
 	host, join          member
 	token               string     // set when host and join are paired
 	sw                  *ethSwitch // ao486: the room's switch and its members (host and join unused but host)
+	paired              time.Time  // when the match began (the history); zero: no match
+	relayed             int        // packets the server relayed in it
 }
 
 type binding struct {
@@ -60,10 +63,37 @@ type binding struct {
 
 type relay struct {
 	key   string
-	conn  *net.UDPConn
+	nonce []byte   // the secret h1's nonces come from (tlsport.go), new at each start
+	udp   *udpConn // answers each player from the address it asked (udp_local.go)
 	mu    sync.Mutex
 	rooms map[string]*room
 	by    map[string]binding // addr -> room/role
+	hist  *history           // the match log (SPEC.md 7, History); nil: none
+	mem   *members           // member cards (SPEC.md 7, Members); nil: names as they come
+	guard *keyGuard          // wrong keys per address (limits.go): HTTP's; the relay gives it its own table
+	said  *rateLimiter       // a source's wrong key in the log once in 10 minutes
+}
+
+// endMatch: a paired room's match is over (locked): to the history, which
+// only queues it.
+func (r *relay) endMatch(rm *room, why string, now time.Time) {
+	if rm.paired.IsZero() {
+		return
+	}
+	if r.hist != nil {
+		from := ""
+		if rm.host.addr != nil {
+			from = rm.host.addr.IP.String()
+		}
+		ev := histEvent{T: now, Ev: "match", Core: rm.core, MD5: rm.md5, Game: rm.game,
+			P: []string{rm.host.name, rm.join.name}, Start: rm.paired, Sec: int(now.Sub(rm.paired) / time.Second),
+			Relay: rm.relayed, End: why, from: from}
+		if rm.host.card != "" || rm.join.card != "" {
+			ev.M = []string{rm.host.card, rm.join.card}
+		}
+		r.hist.add(ev)
+	}
+	rm.paired, rm.relayed = time.Time{}, 0
 }
 
 type outgoing struct {
@@ -72,7 +102,36 @@ type outgoing struct {
 }
 
 func newRelay(key string, conn *net.UDPConn) *relay {
-	return &relay{key: key, conn: conn, rooms: map[string]*room{}, by: map[string]binding{}}
+	n := make([]byte, 32)
+	if _, err := rand.Read(n); err != nil {
+		panic("no random numbers: " + err.Error())
+	}
+	return &relay{key: key, nonce: n, udp: newUDPConn(conn), rooms: map[string]*room{}, by: map[string]binding{}, guard: newKeyGuard(),
+		said: newRateLimiter(1, wrongKeyWindow)}
+}
+
+// ctrlText: a control answer as SPEC 7 has it, fields apart by tabs: "ERR"
+// is a field of its own and the reason the next ("ERR\tno room with this
+// game"); Main and Mesen read it so (it went "ERR no room ..." until
+// 2026-11-24, and neither showed the reason).
+func ctrlText(text string) string {
+	if strings.HasPrefix(text, "ERR ") {
+		return "ERR\t" + text[4:]
+	}
+	return text
+}
+
+// roomsFrom: the rooms an address hosts now (locked; an IPv6 address by its
+// /64, limits.go), ao486's switch rooms too.
+func (r *relay) roomsFrom(from *net.UDPAddr, now time.Time) int {
+	a := addrKey(from.IP.String())
+	n := 0
+	for _, o := range r.rooms {
+		if o.host.live(now) && addrKey(o.host.addr.IP.String()) == a {
+			n++
+		}
+	}
+	return n
 }
 
 // cleanField keeps printable ASCII without tabs, at most max bytes.
@@ -86,10 +145,14 @@ func cleanField(s string, max int) string {
 	return b.String()
 }
 
-// cleanName: letters, digits, space and -_. ; at most 16 (SPEC.md 7, "Names").
+// nameMax: a player's name, at most (SPEC.md 7, "Names"): what the pages,
+// the town and the boss fight's windows show whole.
+const nameMax = 12
+
+// cleanName: letters, digits, space and -_. ; at most nameMax (SPEC.md 7, "Names").
 func cleanName(s string) string {
 	var b strings.Builder
-	for i := 0; i < len(s) && b.Len() < 16; i++ {
+	for i := 0; i < len(s) && b.Len() < nameMax; i++ {
 		c := s[i]
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte(" -_.", c) >= 0 {
 			b.WriteByte(c)
@@ -146,11 +209,12 @@ func (r *relay) release(k string, b binding) []outgoing {
 					first = m
 				}
 			}
-			rm.host = member{first.addr, first.seen, first.name, ""}
+			rm.host = member{first.addr, first.seen, first.name, "", ""}
 		}
 		return rm.sw.roster()
 	}
 	if b.host {
+		r.endMatch(rm, "closed", time.Now())
 		if rm.join.addr != nil {
 			delete(r.by, rm.join.addr.String())
 		}
@@ -160,6 +224,7 @@ func (r *relay) release(k string, b binding) []outgoing {
 		delete(r.rooms, rm.id)
 		return nil
 	}
+	r.endMatch(rm, "bye", time.Now())
 	if rm.join.addr != nil {
 		delete(r.by, rm.join.addr.String())
 	}
@@ -169,13 +234,24 @@ func (r *relay) release(k string, b binding) []outgoing {
 }
 
 func (r *relay) control(pkt string, from *net.UDPAddr, now time.Time) []outgoing {
-	reply := func(text string) []outgoing { return []outgoing{{from, ctrlPrefix + text}} }
+	reply := func(text string) []outgoing { return []outgoing{{from, ctrlPrefix + ctrlText(text)}} }
 	f := strings.Split(strings.TrimRight(pkt[len(ctrlPrefix):], "\r\n"), "\t")
 	if len(f) < 4 || (f[0] != "REG" && f[0] != "BYE") {
 		return reply("ERR bad request")
 	}
-	if subtle.ConstantTimeCompare([]byte(f[1]), []byte(r.key)) != 1 {
-		log.Printf("%s: wrong key", from)
+	// a wrong key over UDP locks nothing out (its source can be forged, and a
+	// lockout could be aimed at someone else; limits.go); said once a while
+	ip := from.IP.String()
+	clear := subtle.ConstantTimeCompare([]byte(f[1]), []byte(r.key)) == 1 // (the key itself: an older MiSTer, Mesen)
+	inClear := map[bool]string{true: " (the key in clear)", false: ""}[clear]
+	keyOK, stale := r.regKey(f, ip, now) // the key, or h1: its HMAC with this address's nonce (tlsport.go)
+	if stale {
+		return reply("ERR nonce " + r.nonceFor(ip, now)) // (the MiSTer takes it and asks again)
+	}
+	if !keyOK {
+		if r.said.allow(addrKey(ip)) {
+			log.Printf("udp %s: wrong key", from)
+		}
 		return reply("ERR wrong key")
 	}
 	id, role := f[2], f[3]
@@ -193,14 +269,60 @@ func (r *relay) control(pkt string, from *net.UDPAddr, now time.Time) []outgoing
 		}
 		if b, ok := r.by[k]; ok && b.room.id == id && b.host == (role == "host") {
 			log.Printf("room %s: %s %s left", id, role, b.room.memberName(b.host))
+			if b.host {
+				r.endMatch(b.room, "closed", now)
+			} else {
+				r.endMatch(b.room, "bye", now)
+			}
 			r.release(k, b)
 		}
 		return nil
 	}
-	if len(f) != 9 {
+	if len(f) != 9 && len(f) != 10 {
 		return reply("ERR bad request")
 	}
+	// a member's REG has a 10th field, t=<ticket> (only to a server whose
+	// hello said members): the member's own name; without it a member's name
+	// shows with "~"; members only: no room without a card
 	name, local := cleanName(f[4]), cleanField(f[5], 48)
+	// the ticket as t=<ticket> (older MiSTers: in clear), or t2=<id>:<mac>
+	// (H2c): its MAC keyed with the ticket's hash over the h1 nonce and the
+	// packet without its key and ticket fields; only with h1 (the nonce comes
+	// from there, so a t2 played again from elsewhere is told a nonce first)
+	th, carded := "", len(f) == 10
+	if carded {
+		if strings.HasPrefix(f[9], "t2=") {
+			if p := strings.Split(f[1], ":"); len(p) == 3 && p[0] == "h1" && r.mem != nil {
+				if id, mac, ok := strings.Cut(f[9][3:], ":"); ok {
+					th, _ = r.mem.ticketMAC(id, mac, p[1]+"\tNPS1 REG\t"+strings.Join(f[2:9], "\t"))
+				}
+			}
+		} else if t := strings.TrimPrefix(f[9], "t="); t != "" {
+			th = ticketHash(t)
+			inClear += " (the ticket in clear)"
+		}
+	}
+	card := ""
+	if r.mem != nil {
+		n, ok := r.mem.claimH(name, th)
+		if !ok {
+			if carded { // a card whose ticket the server does not know (a day gone): log in again
+				return reply("ERR login: log in again (this server does not know the ticket)")
+			}
+			return reply("ERR members only: this server needs a member card")
+		}
+		name = n
+		_, card, _ = r.mem.ticketMemberH(th)
+	}
+	// a carded REG's OK says whether the ticket was good: member, or login
+	// (the MiSTer logs in again: the server started anew, or a day went by)
+	answer := ""
+	if carded {
+		answer = "\tlogin"
+		if card != "" {
+			answer = "\tmember"
+		}
+	}
 	core := cleanField(f[6], 16)
 	sum := strings.ToLower(f[7])
 	nameMax := 80
@@ -213,7 +335,7 @@ func (r *relay) control(pkt string, from *net.UDPAddr, now time.Time) []outgoing
 		return reply("ERR bad request")
 	}
 	if isSwitchCore(core) {
-		return r.controlSwitch(id, role, name, local, core, from, now)
+		return r.controlSwitch(id, role, name, local, core, answer, from, now)
 	}
 
 	var rm *room
@@ -226,9 +348,12 @@ func (r *relay) control(pkt string, from *net.UDPAddr, now time.Time) []outgoing
 			if len(r.rooms) >= maxRooms {
 				return reply("ERR server full")
 			}
+			if r.roomsFrom(from, now) >= roomsPerAddr {
+				return reply("ERR too many rooms from your address")
+			}
 			rm = &room{id: id, created: now}
 			r.rooms[id] = rm
-			log.Printf("room %s: %s opens it with %s (%s)", id, name, game, core)
+			log.Printf("room %s: %s opens it with %s (%s)%s", id, name, game, core, inClear)
 		} else if rm.sw != nil {
 			return reply("ERR room " + id + " already has a host")
 		} else if rm.host.live(now) && rm.host.addr.String() != k {
@@ -238,7 +363,7 @@ func (r *relay) control(pkt string, from *net.UDPAddr, now time.Time) []outgoing
 		if rm.host.addr != nil && rm.host.addr.String() != k {
 			delete(r.by, rm.host.addr.String()) // the old host's address no longer speaks for the room
 		}
-		rm.host = member{from, now, name, local}
+		rm.host = member{from, now, name, local, card}
 	} else {
 		if id == "*" {
 			if b, ok := r.by[k]; ok && !b.host {
@@ -265,13 +390,14 @@ func (r *relay) control(pkt string, from *net.UDPAddr, now time.Time) []outgoing
 			return reply("ERR room is full")
 		}
 		if rm.join.addr == nil || rm.join.addr.String() != k {
-			log.Printf("room %s: %s joins %s", rm.id, name, rm.host.name)
+			log.Printf("room %s: %s joins %s%s", rm.id, name, rm.host.name, inClear)
+			r.endMatch(rm, "new", now)
 			if rm.join.addr != nil {
 				delete(r.by, rm.join.addr.String())
 			}
 			rm.token = ""
 		}
-		rm.join = member{from, now, name, local}
+		rm.join = member{from, now, name, local, card}
 	}
 	r.bind(k, rm, role == "host")
 
@@ -280,11 +406,14 @@ func (r *relay) control(pkt string, from *net.UDPAddr, now time.Time) []outgoing
 		me, other = other, me
 	}
 	if !other.live(now) {
-		return reply(strings.Join([]string{"OK", role, "waiting", rm.id}, "\t"))
+		return reply(strings.Join([]string{"OK", role, "waiting", rm.id}, "\t") + answer)
 	}
-	out := reply(strings.Join([]string{"OK", role, "paired", rm.id}, "\t"))
+	out := reply(strings.Join([]string{"OK", role, "paired", rm.id}, "\t") + answer)
 	if rm.token == "" {
 		rm.token = newToken()
+		rm.paired, rm.relayed = now, 0
+		r.hist.seen(rm.host.name, rm.host.card)
+		r.hist.seen(rm.join.name, rm.join.card)
 		out = append(out, outgoing{other.addr, r.peerMsg(me, rm.token)}) // tell the waiting side now
 	}
 	return append(out, outgoing{from, r.peerMsg(other, rm.token)})
@@ -323,7 +452,7 @@ func (r *relay) match(core, sum string, now time.Time) (*room, int) {
 func (r *relay) run() {
 	buf := make([]byte, 2048)
 	for {
-		n, from, err := r.conn.ReadFromUDP(buf)
+		n, from, err := r.udp.read(buf, time.Now())
 		if err != nil {
 			log.Printf("udp: %v", err)
 			continue
@@ -335,7 +464,7 @@ func (r *relay) run() {
 			out := r.control(string(pkt), from, now)
 			r.mu.Unlock()
 			for _, o := range out {
-				r.conn.WriteToUDP([]byte(o.msg), o.to)
+				r.udp.write([]byte(o.msg), o.to)
 			}
 			continue
 		}
@@ -344,7 +473,7 @@ func (r *relay) run() {
 			out := b.room.sw.packet(from.String(), pkt, now)
 			r.mu.Unlock()
 			for _, o := range out {
-				r.conn.WriteToUDP([]byte(o.msg), o.to)
+				r.udp.write([]byte(o.msg), o.to)
 			}
 			continue
 		}
@@ -357,44 +486,52 @@ func (r *relay) run() {
 			me.seen = now
 			if other.live(now) {
 				to = other.addr
+				b.room.relayed++
 			}
 		}
 		r.mu.Unlock()
 		if to != nil {
-			r.conn.WriteToUDP(pkt, to)
+			r.udp.write(pkt, to)
 		}
 	}
 }
 
 func (r *relay) sweep() {
 	for range time.Tick(5 * time.Second) {
-		now := time.Now()
-		r.mu.Lock()
-		var out []outgoing
-		for _, rm := range r.rooms {
-			if rm.sw != nil {
-				for k, m := range rm.sw.members {
-					if now.Sub(m.seen) > peerTimeout {
-						log.Printf("room %s: %s gone", rm.id, m.name)
-						out = append(out, r.release(k, binding{rm, false})...)
-					}
+		r.sweepOnce(time.Now())
+	}
+}
+
+// sweepOnce frees the places of members silent for peerTimeout.
+func (r *relay) sweepOnce(now time.Time) {
+	r.mu.Lock()
+	var out []outgoing
+	for _, rm := range r.rooms {
+		if rm.sw != nil {
+			for k, m := range rm.sw.members {
+				if now.Sub(m.seen) > peerTimeout {
+					log.Printf("room %s: %s gone", rm.id, m.name)
+					out = append(out, r.release(k, binding{rm, false})...)
 				}
-				continue
 			}
-			if rm.join.addr != nil && now.Sub(rm.join.seen) > peerTimeout {
-				log.Printf("room %s: %s gone", rm.id, rm.join.name)
-				r.release(rm.join.addr.String(), binding{rm, false})
-			}
-			if now.Sub(rm.host.seen) > peerTimeout {
-				log.Printf("room %s: closed (%s gone)", rm.id, rm.host.name)
-				r.release(rm.host.addr.String(), binding{rm, true})
-			}
+			continue
 		}
-		r.mu.Unlock()
-		for _, o := range out {
-			r.conn.WriteToUDP([]byte(o.msg), o.to)
+		if rm.join.addr != nil && now.Sub(rm.join.seen) > peerTimeout {
+			log.Printf("room %s: %s gone", rm.id, rm.join.name)
+			r.endMatch(rm, "gone", now)
+			r.release(rm.join.addr.String(), binding{rm, false})
+		}
+		if now.Sub(rm.host.seen) > peerTimeout {
+			log.Printf("room %s: closed (%s gone)", rm.id, rm.host.name)
+			r.endMatch(rm, "gone", now)
+			r.release(rm.host.addr.String(), binding{rm, true})
 		}
 	}
+	r.mu.Unlock()
+	for _, o := range out {
+		r.udp.write([]byte(o.msg), o.to)
+	}
+	r.udp.sweep(now, 2*peerTimeout)
 }
 
 type roomInfo struct {

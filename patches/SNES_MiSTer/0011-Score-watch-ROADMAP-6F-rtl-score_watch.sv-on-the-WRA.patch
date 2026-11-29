@@ -1,0 +1,343 @@
+From d25ebd53122e9c2bd55aeb5e72f74bcfc240c7c3 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 17:57:33 +0100
+Subject: [PATCH 11/14] Score watch (ROADMAP 6F): rtl/score_watch.sv on the
+ WRAM write strobe, SCORE_SET/SCORE_GET in hps_ext; snes_sim WATCH= (against
+ WRAM every frame) and WRAM_WATCH=
+---
+ SNES.sv            |  7 +++-
+ files.qip          |  1 +
+ rtl/hps_ext.v      | 42 ++++++++++++++++++++++--
+ rtl/score_watch.sv | 80 ++++++++++++++++++++++++++++++++++++++++++++++
+ sim/Makefile       |  2 +-
+ sim/sim_top.sv     | 14 ++++++++
+ sim/snes_sim.cpp   | 46 ++++++++++++++++++++++++++
+ 7 files changed, 188 insertions(+), 4 deletions(-)
+ create mode 100644 rtl/score_watch.sv
+
+diff --git a/SNES.sv b/SNES.sv
+index c6cb84b..fb68056 100644
+--- a/SNES.sv
++++ b/SNES.sv
+@@ -1424,7 +1424,12 @@ hps_ext hps_ext
+ 	.bsx_free1(bsx_free1),
+ 	.bsx_ch2(bsx_ch2),
+ 	.bsx_gen2(bsx_gen2),
+-	.bsx_free2(bsx_free2)
++	.bsx_free2(bsx_free2),
++
++	// the score watch sees WRAM writes as the WRAM itself takes them (wr1 below)
++	.wram_write(~WRAM_CE_N & ~WRAM_WE_N & SNES_SYSCLKF_CE),
++	.wram_addr(WRAM_ADDR),
++	.wram_data(WRAM_D)
+ );
+ 
+ // Satellaview: Main writes frames for the receiver's queues as downloads with
+diff --git a/files.qip b/files.qip
+index 06e9da0..830649e 100644
+--- a/files.qip
++++ b/files.qip
+@@ -16,6 +16,7 @@ set_global_assignment -name VHDL_FILE rtl/bram.vhd
+ set_global_assignment -name VHDL_FILE rtl/mlab.vhd
+ set_global_assignment -name SYSTEMVERILOG_FILE rtl/ddram.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE rtl/netplay.sv
++set_global_assignment -name SYSTEMVERILOG_FILE rtl/score_watch.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE rtl/sdram.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE rtl/ioport.sv
+ set_global_assignment -name SYSTEMVERILOG_FILE rtl/lightgun.sv
+diff --git a/rtl/hps_ext.v b/rtl/hps_ext.v
+index 22b53d7..5a7081d 100644
+--- a/rtl/hps_ext.v
++++ b/rtl/hps_ext.v
+@@ -48,7 +48,13 @@ module hps_ext
+ 	input       [7:0] bsx_free1,
+ 	input      [13:0] bsx_ch2,
+ 	input       [7:0] bsx_gen2,
+-	input       [7:0] bsx_free2
++	input       [7:0] bsx_free2,
++
++	// score watch (ROADMAP 6F, rtl/score_watch.sv): WRAM writes; Main names up
++	// to 8 addresses and reads the last byte written to each and a count
++	input             wram_write,
++	input      [16:0] wram_addr,
++	input       [7:0] wram_data
+ );
+ 
+ assign EXT_BUS[15:0] = io_dout;
+@@ -64,6 +70,11 @@ localparam CD_GET = 'h34;
+ localparam CD_SET = 'h35;
+ localparam BSX_GET = 'h50;
+ localparam BSX_SET = 'h51;
++// SCORE_SET: word 1 {on, 12'd0, slot[2:0]}, word 2 address[15:0], word 3 address[16]
++//            (the slot is written with word 3; its value and count start from 0)
++// SCORE_GET: words 1-8 {count, value} of slots 0-7
++localparam SCORE_SET = 'h52;
++localparam SCORE_GET = 'h53;
+ 
+ reg [15:0] io_dout;
+ initial bsx_feed_en = 0;
+@@ -75,6 +86,7 @@ always@(posedge clk_sys) begin
+ 	reg  [7:0] cd_req = 0;
+ 
+ 	cd_get <= 0;
++	score_we <= 0;
+ 	if(cd_put) cd_req <= cd_req + 1'd1;
+ 
+ 	if(~io_enable) begin
+@@ -90,7 +102,8 @@ always@(posedge clk_sys) begin
+ 
+ 		if(byte_cnt == 0) begin
+ 			cmd <= io_din;
+-			dout_en <= (io_din >= EXT_CMD_MIN && io_din <= EXT_CMD_MAX) || io_din == BSX_GET || io_din == BSX_SET;
++			dout_en <= (io_din >= EXT_CMD_MIN && io_din <= EXT_CMD_MAX) || io_din == BSX_GET || io_din == BSX_SET ||
++			           io_din == SCORE_SET || io_din == SCORE_GET;
+ 			if(io_din == CD_GET) io_dout <= cd_req;
+ 		end else begin
+ 			case(cmd)
+@@ -122,11 +135,36 @@ always@(posedge clk_sys) begin
+ 
+ 				BSX_SET:
+ 					if(byte_cnt == 1) bsx_feed_en <= io_din[0];
++
++				SCORE_SET:
++					case(byte_cnt)
++						1: begin score_on <= io_din[15]; score_idx <= io_din[2:0]; end
++						2: score_addr[15:0] <= io_din;
++						3: begin score_addr[16] <= io_din[0]; score_we <= 1; end
++					endcase
++
++				SCORE_GET:
++					if(byte_cnt <= 8) io_dout <= score_rd;
+ 			endcase
+ 		end
+ 	end
+ end
+ 
++reg        score_we = 0;
++reg  [2:0] score_idx;
++reg        score_on;
++reg [16:0] score_addr;
++wire [15:0] score_rd;
++
++// SCORE_GET word n (read in the transfer with byte_cnt n, as BSX_GET) is slot n-1
++score_watch #(.AW(17), .NES(0)) score_watch
++(
++	.clk(clk_sys),
++	.cfg_we(score_we), .cfg_idx(score_idx), .cfg_on(score_on), .cfg_addr(score_addr),
++	.wr(wram_write), .addr(wram_addr), .data(wram_data),
++	.rd_idx(byte_cnt[2:0] - 3'd1), .rd(score_rd)
++);
++
+ reg [47:0] cd_in;
+ reg [47:0] cd_out;
+ reg cd_put, cd_get;
+diff --git a/rtl/score_watch.sv b/rtl/score_watch.sv
+new file mode 100644
+index 0000000..8e21669
+--- /dev/null
++++ b/rtl/score_watch.sv
+@@ -0,0 +1,80 @@
++// Score watch (ROADMAP 6F): Main names up to 8 RAM addresses; for each, the
++// core keeps the last byte the game wrote there and a count of those writes.
++// Main reads them, turns them into the game's score with a description of the
++// game, and sends it to the netplay server. The watch only listens to the
++// write bus: the emulated machine does not change (netplay stays in step).
++//
++// Main's side (hps_ext): SCORE_SET writes one slot (index, on, address; the
++// slot's value and count start again from 0), SCORE_GET reads all 8 slots
++// as {count, value}.
++//
++// NES = 1: an address below $2000 (the 2 kB internal RAM and its mirrors)
++// matches every mirror of it.
++
++module score_watch #(parameter AW = 17, parameter NES = 0)
++(
++	input               clk,
++
++	input               cfg_we,
++	input         [2:0] cfg_idx,
++	input               cfg_on,
++	input      [AW-1:0] cfg_addr,
++
++	input               wr,          // a write: data to addr (may be held for several cycles)
++	input      [AW-1:0] addr,
++	input         [7:0] data,
++
++	input         [2:0] rd_idx,
++	output       [15:0] rd           // {count, value} of slot rd_idx
++);
++
++reg          on    [8];
++reg [AW-1:0] where [8];
++reg    [7:0] value [8];
++reg    [7:0] count [8];
++reg    [7:0] hit_d;                  // last cycle's match, per slot: one count per write
++
++// the bus, one cycle later (timing)
++reg          wr_r;
++reg [AW-1:0] addr_r;
++reg    [7:0] data_r;
++always @(posedge clk) begin
++	wr_r   <= wr;
++	addr_r <= addr;
++	data_r <= data;
++end
++
++function automatic match(input [AW-1:0] slot, input [AW-1:0] a);
++	if (NES && slot < 'h2000) match = (a < 'h2000) && (a[10:0] == slot[10:0]);
++	else match = (a == slot);
++endfunction
++
++integer i;
++always @(posedge clk) begin
++	for (i = 0; i < 8; i = i + 1) begin
++		if (cfg_we && cfg_idx == i[2:0]) begin
++			on[i]    <= cfg_on;
++			where[i] <= cfg_addr;
++			value[i] <= 8'd0;
++			count[i] <= 8'd0;
++			hit_d[i] <= 1'b0;
++		end else begin
++			hit_d[i] <= wr_r && on[i] && match(where[i], addr_r);
++			if (wr_r && on[i] && match(where[i], addr_r)) begin
++				value[i] <= data_r;
++				if (!hit_d[i]) count[i] <= count[i] + 8'd1;
++			end
++		end
++	end
++end
++
++assign rd = {count[rd_idx], value[rd_idx]};
++
++initial begin
++	for (i = 0; i < 8; i = i + 1) begin
++		on[i] = 0; where[i] = 0; value[i] = 0; count[i] = 0;
++	end
++	hit_d = 0;
++end
++
++endmodule
+diff --git a/sim/Makefile b/sim/Makefile
+index b41972e..2e9e62d 100644
+--- a/sim/Makefile
++++ b/sim/Makefile
+@@ -9,7 +9,7 @@ GHDL_IMAGE ?= hdlc/ghdl:yosys
+ BUILD      := build
+ TOPS       := SNES DSP_LHRomMap SA1Map SufamiMap BSXMap
+ VLOG_SV    := ../rtl/main.v ../rtl/netplay.sv ../rtl/ioport.sv ../rtl/cheatcodes.sv ../rtl/savestates.sv \
+-              ../rtl/savestates_regs.sv ../rtl/savestates_map.sv ../rtl/savestates_sa1.sv
++              ../rtl/savestates_regs.sv ../rtl/savestates_map.sv ../rtl/savestates_sa1.sv ../rtl/score_watch.sv
+ VHDL_SRC   := $(shell sed 's|^|../|' vhdl_files.txt)
+ FRAMES     ?= 60
+ VFLAGS     := -O3 --x-assign 0 --x-initial 0 -Wno-fatal -Wno-PROCASSWIRE -Wno-WIDTH \
+diff --git a/sim/sim_top.sv b/sim/sim_top.sv
+index 7b9ac55..ac17523 100644
+--- a/sim/sim_top.sv
++++ b/sim/sim_top.sv
+@@ -29,6 +29,14 @@ module sim_top (
+ 	output  [7:0] bsx_gen2,
+ 	output  [7:0] bsx_free2,
+ 
++	// the score watch (rtl/score_watch.sv) as SNES.sv's hps_ext has it, driven by snes_sim (WATCH=)
++	input         score_cfg_we,
++	input   [2:0] score_cfg_idx,
++	input         score_cfg_on,
++	input  [16:0] score_cfg_addr,
++	input   [2:0] score_rd_idx,
++	output [15:0] score_rd,
++
+ 	input  [11:0] joy0,           // the local pad (also netplay's local_joy)
+ 	input  [11:0] joy1,
+ 
+@@ -367,4 +375,10 @@ main #(
+ 	.AUDIO_R(audio_r)
+ );
+ 
++score_watch #(.AW(17), .NES(0)) score_watch(
++	.clk(clk_sys),
++	.cfg_we(score_cfg_we), .cfg_idx(score_cfg_idx), .cfg_on(score_cfg_on), .cfg_addr(score_cfg_addr),
++	.wr(~wram_ce_n & ~wram_we_n & sysclkf_ce), .addr(wram_addr), .data(wram_d),
++	.rd_idx(score_rd_idx), .rd(score_rd));
++
+ endmodule
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index 1f05144..47fa1fa 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -653,6 +653,20 @@ int main(int argc, char **argv)
+ 
+ 	// reset for a while, then release (RESET_N follows at HVCNT_ATZERO)
+ 	int frame = -1;               // the first VBlank start ends frame 0
++	// WATCH="f34,f35,f36" (hex WRAM offsets, T2h): the score watch's slots, set
++	// as Main's SCORE_SET once the machine runs (frame 1), checked every frame
++	int score_slots = 0;
++	unsigned score_addr[8] = {}, score_count[8] = {}, score_checks = 0, score_changes = 0, score_fails = 0;
++	bool score_set = false;
++	if (const char *w = getenv("WATCH")) {
++		std::string ws = w;
++		for (size_t p = 0; p < ws.size() && score_slots < 8; ) {
++			size_t q = ws.find(',', p);
++			if (q == std::string::npos) q = ws.size();
++			score_addr[score_slots++] = strtoul(ws.substr(p, q - p).c_str(), 0, 16) & 0x1FFFF;
++			p = q + 1;
++		}
++	}
+ 	if (restore_path) {
+ #ifdef SAVABLE
+ 		m.restore(restore_path);
+@@ -680,6 +694,15 @@ int main(int argc, char **argv)
+ 	uint64_t max_cycles = m.cycle + (uint64_t)(frames + 4) * 450000ULL;   // m.cycle: after --dirty
+ 
+ 	while (frame < frames && m.cycle < max_cycles + frozen_cycles) {
++		if (score_slots && !score_set && frame >= 1) {
++			for (int i = 0; i < score_slots; i++) {
++				m.top->score_cfg_idx = i; m.top->score_cfg_on = 1; m.top->score_cfg_addr = score_addr[i];
++				m.top->score_cfg_we = 1;
++				m.step();
++				m.top->score_cfg_we = 0;
++			}
++			score_set = true;
++		}
+ 		Vsim_top *t = m.top.get();
+ 		bool was_frozen = freeze_left > 0;
+ #ifdef TRACE
+@@ -745,6 +768,26 @@ int main(int argc, char **argv)
+ 				       (unsigned long long)fnv(fnv(FNV0, m.vram1.data(), m.vram1.size()), m.vram2.data(), m.vram2.size()),
+ 				       (unsigned long long)fnv(FNV0, m.aram.data(), m.aram.size()));
+ 				if (fd && getenv("FEED_LOG")) printf("  feed ch1 %04x gen %u free %u  ch2 %04x gen %u free %u  batches %u frames %u\n", t->bsx_ch1, t->bsx_gen1, t->bsx_free1, t->bsx_ch2, t->bsx_gen2, t->bsx_free2, fd->batches, fd->frames);
++				if (score_slots && frame >= 2) {   // WATCH= (T2h): the score watch against WRAM, every frame
++					for (int i = 0; i < score_slots; i++) {
++						m.top->score_rd_idx = i; m.top->eval();
++						unsigned v = m.top->score_rd & 0xFF, n = m.top->score_rd >> 8;
++						if (n != score_count[i]) { score_changes++; score_count[i] = n; printf("  watch %05x = %02x (count %u)\n", score_addr[i], v, n); }
++						if (n) {
++							score_checks++;
++							if (v != m.wram[score_addr[i]]) { score_fails++; printf("  watch FAIL %05x: watch %02x, wram %02x\n", score_addr[i], v, m.wram[score_addr[i]]); }
++						}
++					}
++				}
++				if (const char *ww = getenv("WRAM_WATCH")) {   // "LO-HI" (hex, WRAM offset): bytes that changed this frame
++					static std::vector<uint8_t> prev;
++					unsigned lo = 0, hi = 0;
++					sscanf(ww, "%x-%x", &lo, &hi);
++					if (prev.empty()) prev = m.wram;
++					for (unsigned a = lo; a <= hi && a < m.wram.size(); a++)
++						if (m.wram[a] != prev[a]) printf("  wram %05x: %02x -> %02x\n", a, prev[a], m.wram[a]);
++					prev = m.wram;
++				}
+ 				if (const char *ms = getenv("MEMSEARCH")) {   // where a string is in WRAM, SDRAM (ROM, PSRAM) and BSRAM
+ 					size_t n = strlen(ms);
+ 					const std::pair<const char *, std::vector<uint8_t> *> mems[] = { {"wram", &m.wram}, {"sdram", &m.sdram}, {"bsram", &m.bsram} };
+@@ -808,6 +851,9 @@ int main(int argc, char **argv)
+ 	}
+ 	fprintf(stderr, "%d frames, %llu cycles, %ld freezes, %llu frozen cycles\n", frame, (unsigned long long)m.cycle,
+ 	        freezes, (unsigned long long)frozen_cycles);
++	if (score_slots)
++		printf("%s watch: %u checks, %u changes, %u differences\n", score_fails || !score_changes ? "FAIL" : "PASS",
++		       score_checks, score_changes, score_fails);
+ 	m.top->final();
+ 	return frame >= frames ? 0 : 1;
+ }
+-- 
+2.43.0
+

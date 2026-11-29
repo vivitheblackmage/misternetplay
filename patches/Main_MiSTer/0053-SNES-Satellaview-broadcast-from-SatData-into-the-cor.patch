@@ -1,0 +1,673 @@
+From 3f2b481303bac5814810b2e1123268e605532ae2 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 01:55:02 +0100
+Subject: [PATCH 053/106] SNES: Satellaview broadcast from SatData into the
+ core's receiver queues (T3x)
+---
+ support/netplay/test/Makefile          |   9 +-
+ support/netplay/test/test_bsx_feed.cpp | 275 +++++++++++++++++++++++++
+ support/snes/bsx.cpp                   | 134 ++++++++++++
+ support/snes/bsx_feed.cpp              |  75 +++++++
+ support/snes/bsx_feed.h                |  69 +++++++
+ support/snes/snes.cpp                  |   5 +
+ support/snes/snes.h                    |   3 +
+ 7 files changed, 568 insertions(+), 2 deletions(-)
+ create mode 100644 support/netplay/test/test_bsx_feed.cpp
+ create mode 100644 support/snes/bsx.cpp
+ create mode 100644 support/snes/bsx_feed.cpp
+ create mode 100644 support/snes/bsx_feed.h
+
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 8407b66..7f93417 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -8,8 +8,9 @@ ENGINE   := ../netplay_proto.cpp ../netplay_session.cpp
+ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
+ 
+ .PHONY: test clean
+-test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness
++test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed udp_harness
+ 	./test_netplay
++	./test_bsx_feed
+ 	./test_ne2000
+ 	./test_eth_link
+ 	./test_rfu
+@@ -70,6 +71,10 @@ test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness
+ test_eth_link: test_eth_link.cpp ../eth_link.cpp ../eth_link.h ../netplay_session.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_eth_link.cpp ../eth_link.cpp
+ 
++# T3x: the Satellaview feed (SPEC.md 16)
++test_bsx_feed: test_bsx_feed.cpp ../../snes/bsx_feed.cpp ../../snes/bsx_feed.h
++	$(CXX) $(CXXFLAGS) -o $@ test_bsx_feed.cpp ../../snes/bsx_feed.cpp
++
+ test_ne2000: test_ne2000.cpp ../ne2000.cpp ../ne2000.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_ne2000.cpp
+ 
+@@ -93,4 +98,4 @@ udp_harness: $(ENGINE) $(RFU) ../netplay.cpp ../netplay.h udp_harness.cpp $(HDRS
+ 	  -o $@ $(ENGINE) $(RFU) ../netplay.cpp udp_harness.cpp md5.o -lpthread
+ 
+ clean:
+-	rm -f test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o
++	rm -f test_bsx_feed test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o
+diff --git a/support/netplay/test/test_bsx_feed.cpp b/support/netplay/test/test_bsx_feed.cpp
+new file mode 100644
+index 0000000..f6aa44a
+--- /dev/null
++++ b/support/netplay/test/test_bsx_feed.cpp
+@@ -0,0 +1,275 @@
++// T3x: Main's Satellaview feed (support/snes/bsx_feed.cpp) against a model of
++// the core's queues (rtl/chip/BSX/BSX_BS.vhd) and a reader that reads them the
++// way the BS-X BIOS does: per 60 Hz frame at most 20 frames, the status byte
++// ($218B) and then the 22 data bytes ($218C).
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <vector>
++#include "../../snes/bsx_feed.h"
++
++static int fails;
++#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++// ---- the core: one queue per stream, as BSX_BS.vhd with FEED_EN = 1
++struct CoreQueue {
++	uint16_t ch = 0;
++	uint8_t gen = 0;
++	uint8_t wr = 0, st = 0, dt = 0, dt_byte = 0;
++	uint8_t mem[128][23];
++	uint64_t last_write_us = 0, first_frame_us = 0;
++	int used() const { uint8_t ls = wr - st, ld = wr - dt; return ls > ld ? ls : ld; }
++	int free() const { return 128 - used(); }
++	void set_channel(uint16_t c) { ch = c; gen++; wr = st = dt = dt_byte = 0; }
++	// a batch as ioctl index 5 carries it (after SNES.sv: SOF with stream/gen, then bytes)
++	int write(const std::vector<uint8_t> &b, uint64_t now) {
++		if (b[1] != gen || ch == 0) return 0;
++		int n = 0;
++		for (size_t at = 2; at + 23 <= b.size(); at += 23) {
++			if (used() >= 128) break;
++			memcpy(mem[wr & 127], &b[at], 23);
++			if (b[at] & 0x10) first_frame_us = now;
++			wr++;
++			n++;
++		}
++		last_write_us = now;
++		return n;
++	}
++	int count() const { uint8_t c = wr - st; return c > 127 ? 127 : c; }   // $218A
++	uint8_t read_status() {                                                  // $218B
++		if (wr == st) return 0;
++		uint8_t s = mem[st & 127][0];
++		uint8_t d = st - dt;
++		if (d != 0 && d <= 128) { dt = st; dt_byte = 0; }
++		st++;
++		return s;
++	}
++	uint8_t read_data() {                                                    // $218C
++		if (wr == dt) return 0xFF;
++		uint8_t v = mem[dt & 127][1 + dt_byte];
++		if (++dt_byte == 22) { dt_byte = 0; dt++; }
++		return v;
++	}
++};
++
++// ---- the broadcast: files per channel
++static std::map<std::string, std::vector<uint8_t>> files;
++static std::string key(uint16_t lci, int n) { char b[32]; snprintf(b, sizeof b, "%04X-%d", lci, n); return b; }
++static void add_file(uint16_t lci, int n, size_t size, uint8_t seed) {
++	std::vector<uint8_t> d(size);
++	for (size_t i = 0; i < size; i++) d[i] = (uint8_t)(seed * 31 + i * 7 + (i >> 8));
++	files[key(lci, n)] = d;
++}
++static int source_calls;
++static bool source(uint16_t lci, int n, std::vector<uint8_t> &out) {
++	source_calls++;
++	auto it = files.find(key(lci, n));
++	if (it == files.end()) return false;
++	out = it->second;
++	return true;
++}
++static std::vector<uint8_t> padded(uint16_t lci, int n) {
++	std::vector<uint8_t> d = files[key(lci, n)];
++	while (d.size() % 22) d.push_back(0xFF);
++	return d;
++}
++
++// ---- the BIOS side: reassembles packets from the frames it reads
++struct Reader {
++	std::vector<uint8_t> cur;
++	bool in_packet = false;
++	std::vector<std::vector<uint8_t>> packets;
++	int bad_flags = 0;
++	void frame(CoreQueue &q) {
++		uint8_t s = q.read_status();
++		std::vector<uint8_t> d(22);
++		for (int i = 0; i < 22; i++) d[i] = q.read_data();
++		if (s & 0x10) { if (in_packet) bad_flags++; cur.clear(); in_packet = true; }
++		else if (!in_packet) { bad_flags++; return; }
++		cur.insert(cur.end(), d.begin(), d.end());
++		if (s & 0x80) { packets.push_back(cur); in_packet = false; }
++	}
++	void vblank(CoreQueue &q, int max = 20) { for (int i = 0; i < max && q.count() > 0; i++) frame(q); }
++};
++
++struct Bench {
++	CoreQueue q[2];
++	BsxFeed feed{source};
++	Reader r[2];
++	uint64_t now = 0;
++	uint64_t gap_violations = 0;
++	// Main polls every 2 ms, the BIOS reads at every 60 Hz frame
++	void run_ms(int ms, int reader_max = 20) {
++		for (int t = 0; t < ms * 1000; t += 2000) {
++			now += 2000;
++			BsxCoreState st;
++			for (int s = 0; s < 2; s++) { st.ch[s] = q[s].ch; st.gen[s] = q[s].gen; st.free[s] = (uint8_t)q[s].free(); }
++			for (int s = 0; s < 2; s++) {
++				bool empty_before = q[s].used() == 0;
++				uint64_t prev_write = q[s].last_write_us;
++				std::vector<uint8_t> b = feed.poll(st, s, now);
++				if (b.size() >= 2) {
++					CHECK(b[0] == s, "batch for stream %d says stream %d", s, b[0]);
++					CHECK((b.size() - 2) % 23 == 0, "batch size %zu", b.size());
++					// a packet's first frame: the previous packet was read out and 1/60 s passed
++					if (b.size() > 2 && (b[2] & 0x10) && prev_write) {
++						if (!empty_before || now - prev_write < BsxFeed::GAP_US) gap_violations++;
++					}
++					q[s].write(b, now);
++				}
++			}
++			if (now % 16666 < 2000) for (int s = 0; s < 2; s++) if (q[s].ch) r[s].vblank(q[s], reader_max);
++		}
++	}
++};
++
++static void test_one_file_repeats()
++{
++	files.clear();
++	add_file(0x124, 0, 110, 1);   // like the core's channel map: 5 frames
++	Bench b;
++	b.q[0].set_channel(0x124);
++	b.run_ms(1000);
++	CHECK(b.r[0].packets.size() >= 10, "one file: %zu packets in 1 s", b.r[0].packets.size());
++	for (auto &p : b.r[0].packets) CHECK(p == padded(0x124, 0), "one file: packet differs (%zu bytes)", p.size());
++	CHECK(b.r[0].bad_flags == 0, "one file: %d frames with wrong start/end flags", b.r[0].bad_flags);
++	CHECK(b.gap_violations == 0, "one file: %llu packets without the 1/60 s gap", (unsigned long long)b.gap_violations);
++}
++
++static void test_sequence_and_wrap()
++{
++	files.clear();
++	add_file(0x122, 0, 330, 2);
++	add_file(0x122, 1, 5000, 3);    // 228 frames: more than the queue holds
++	add_file(0x122, 2, 23, 4);      // 2 frames, the last one partial
++	Bench b;
++	b.q[0].set_channel(0x122);
++	b.run_ms(4000);
++	auto &p = b.r[0].packets;
++	CHECK(p.size() >= 6, "sequence: %zu packets", p.size());
++	for (size_t i = 0; i < p.size(); i++) {
++		int n = (int)(i % 3);
++		CHECK(p[i] == padded(0x122, n), "sequence: packet %zu is not file %d (%zu bytes)", i, n, p[i].size());
++	}
++	CHECK(b.r[0].bad_flags == 0, "sequence: %d bad flags", b.r[0].bad_flags);
++	CHECK(b.gap_violations == 0, "sequence: %llu gap violations", (unsigned long long)b.gap_violations);
++}
++
++static void test_slow_reader_never_overruns()
++{
++	files.clear();
++	add_file(0x121, 0, 20000, 5);   // 910 frames
++	Bench b;
++	b.q[0].set_channel(0x121);
++	b.run_ms(6000, 3);               // reads only 3 frames per 60 Hz frame
++	CHECK(!b.r[0].packets.empty(), "slow reader: nothing complete");
++	for (auto &p : b.r[0].packets) CHECK(p == padded(0x121, 0), "slow reader: packet differs");
++	CHECK(b.r[0].bad_flags == 0, "slow reader: %d bad flags", b.r[0].bad_flags);
++}
++
++static void test_channel_switch()
++{
++	files.clear();
++	add_file(0x121, 0, 20000, 6);
++	add_file(0x123, 0, 44, 7);
++	Bench b;
++	b.q[0].set_channel(0x121);
++	b.run_ms(50);                    // mid-way through the big packet
++	CHECK(b.r[0].packets.empty(), "switch: the big packet cannot be complete yet");
++	b.q[0].set_channel(0x123);       // the BIOS changes channel: queue empty, generation up
++	b.r[0] = Reader();
++	b.run_ms(500);
++	CHECK(!b.r[0].packets.empty(), "switch: nothing from the new channel");
++	for (auto &p : b.r[0].packets) CHECK(p == padded(0x123, 0), "switch: a frame of the old channel got through");
++	CHECK(b.r[0].bad_flags == 0, "switch: %d bad flags (the new channel must start at a packet)", b.r[0].bad_flags);
++}
++
++static void test_stale_generation_dropped()
++{
++	files.clear();
++	add_file(0x121, 0, 2000, 8);
++	CoreQueue q;
++	q.set_channel(0x121);
++	BsxFeed f(source);
++	BsxCoreState st = {{q.ch, 0}, {q.gen, 0}, {(uint8_t)q.free(), 128}};
++	std::vector<uint8_t> b = f.poll(st, 0, 1000);
++	CHECK(b.size() > 2, "stale: no batch");
++	q.set_channel(0x121);            // the BIOS wrote the same channel again while the batch was on its way
++	CHECK(q.write(b, 1000) == 0, "stale: a batch for the old generation was taken");
++	st.gen[0] = q.gen; st.free[0] = (uint8_t)q.free();
++	b = f.poll(st, 0, 3000);
++	CHECK(b.size() > 2 && (b[2] & 0x10) && q.write(b, 3000) > 0, "stale: the new generation does not start with a packet start");
++}
++
++static void test_missing_channel_retries()
++{
++	files.clear();
++	Bench b;
++	b.q[0].set_channel(0x200);
++	source_calls = 0;
++	b.run_ms(500);
++	CHECK(b.q[0].wr == 0, "missing: frames written for a channel without files");
++	CHECK(source_calls <= 2, "missing: asked %d times in 0.5 s (retry is %llu ms)", source_calls,
++	      (unsigned long long)(BsxFeed::RETRY_US / 1000));
++	add_file(0x200, 0, 66, 9);       // the file appears (the server sent it, or it was copied)
++	b.run_ms(1500);
++	CHECK(!b.r[0].packets.empty(), "missing: the file that appeared is not sent");
++}
++
++static void test_time_channel_left_alone()
++{
++	files.clear();
++	add_file(0x000, 0, 22, 10);
++	Bench b;
++	b.q[0].set_channel(0x000);
++	b.run_ms(200);
++	CHECK(b.q[0].wr == 0, "time: Main wrote frames for channel 0 (the core answers it)");
++}
++
++static void test_two_streams()
++{
++	files.clear();
++	add_file(0x124, 0, 110, 11);
++	add_file(0x130, 0, 1000, 12);
++	Bench b;
++	b.q[0].set_channel(0x124);
++	b.q[1].set_channel(0x130);
++	b.run_ms(1500);
++	CHECK(!b.r[0].packets.empty() && !b.r[1].packets.empty(), "two streams: %zu and %zu packets",
++	      b.r[0].packets.size(), b.r[1].packets.size());
++	for (auto &p : b.r[0].packets) CHECK(p == padded(0x124, 0), "two streams: stream 1 got another channel");
++	for (auto &p : b.r[1].packets) CHECK(p == padded(0x130, 0), "two streams: stream 2 got another channel");
++}
++
++static void test_core_reset()
++{
++	files.clear();
++	add_file(0x124, 0, 110, 13);
++	Bench b;
++	b.q[0].set_channel(0x124);
++	b.run_ms(300);
++	size_t before = b.r[0].packets.size();
++	b.q[0] = CoreQueue();            // the core was reset: channel 0, generation 0
++	b.q[0].set_channel(0x124);       // generation 1 again, as before the reset
++	b.r[0] = Reader();
++	b.run_ms(300);
++	CHECK(before > 0 && !b.r[0].packets.empty(), "reset: no packets after the reset");
++	CHECK(b.r[0].bad_flags == 0, "reset: %d bad flags", b.r[0].bad_flags);
++}
++
++int main()
++{
++	test_one_file_repeats();
++	test_sequence_and_wrap();
++	test_slow_reader_never_overruns();
++	test_channel_switch();
++	test_stale_generation_dropped();
++	test_missing_channel_retries();
++	test_time_channel_left_alone();
++	test_two_streams();
++	test_core_reset();
++	printf(fails ? "test_bsx_feed: %d FAILED\n" : "test_bsx_feed: all passed\n", fails);
++	return fails ? 1 : 0;
++}
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+new file mode 100644
+index 0000000..0796d55
+--- /dev/null
++++ b/support/snes/bsx.cpp
+@@ -0,0 +1,134 @@
++// Satellaview: Main feeds the SNES core's receiver (rtl/chip/BSX/BSX_BS.vhd).
++//
++// When a BS-X game (a .bs file, or bsx_bios.rom itself) is loaded and a
++// SatData folder with a channel map (BSX0124-0.bin) is found, Main turns the
++// core's feed on: every channel except the time is then served from the
++// files, the same BSXhhhh-N.bin files Snes9x and bsnes-plus read (made with
++// SatellaWave, for example). Without SatData the core keeps its small
++// built-in broadcast. Folders, first found wins:
++//   <folder of the loaded file>/SatData
++//   games/SNES/SatData
++// Which frames go where is decided by BsxFeed (bsx_feed.cpp); this file only
++// talks to the core: the state over hps_ext (BSX_GET/BSX_SET), the frames as
++// downloads with index 5 during play (as the MSU audio).
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++#include <string>
++#include "../../file_io.h"
++#include "../../user_io.h"
++#include "../../spi.h"
++#include "snes.h"
++#include "bsx_feed.h"
++
++#define BSX_GET 0x50
++#define BSX_SET 0x51
++#define BSX_INDEX 5
++
++static BsxFeed *feed;
++static std::string satdir;
++static uint64_t next_poll;
++
++static uint64_t now_us()
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
++}
++
++static bool read_file(const std::string &path, std::vector<uint8_t> &out)
++{
++	fileTYPE f = {};
++	if (!FileOpen(&f, path.c_str(), 1)) return false;
++	out.resize(f.size);
++	bool ok = !f.size || FileReadAdv(&f, out.data(), f.size) == (int)f.size;
++	FileClose(&f);
++	return ok;
++}
++
++static void set_feed(int on)
++{
++	spi_uio_cmd_cont(BSX_SET);
++	spi_w(on ? 1 : 0);
++	DisableIO();
++}
++
++static bool is_bsx(const char *name)
++{
++	const char *ext = strrchr(name, '.');
++	if (ext && !strcasecmp(ext, ".bs")) return true;
++	// bsx_bios.rom loaded on its own: its header says so (snes.cpp does the same)
++	fileTYPE f = {};
++	if (!FileOpen(&f, name, 1)) return false;
++	char hdr[21] = {};
++	uint32_t at = 0x7FC0 + ((f.size & 0x3FF) == 0x200 ? 0x200 : 0);
++	bool yes = f.size > at + 21 && FileSeek(&f, at, SEEK_SET) && FileReadAdv(&f, hdr, 21) == 21 &&
++	           !memcmp(hdr, "Satellaview BS-X     ", 21);
++	FileClose(&f);
++	return yes;
++}
++
++void snes_bsx_init(const char *name)
++{
++	delete feed;
++	feed = nullptr;
++	satdir.clear();
++	if (!name || !is_bsx(name)) {
++		set_feed(0);
++		return;
++	}
++
++	std::string dirs[2];
++	const char *slash = strrchr(name, '/');
++	dirs[0] = (slash ? std::string(name, slash - name) : std::string(".")) + "/SatData";
++	dirs[1] = std::string(HomeDir()) + "/SatData";
++	for (auto &d : dirs) {
++		if (FileExists((d + "/BSX0124-0.bin").c_str(), 0)) {
++			satdir = d;
++			break;
++		}
++	}
++	if (satdir.empty()) {
++		printf("BS-X: no SatData (BSX0124-0.bin in %s or %s), the core's own broadcast\n", dirs[0].c_str(), dirs[1].c_str());
++		set_feed(0);
++		return;
++	}
++
++	std::string dir = satdir;
++	feed = new BsxFeed([dir](uint16_t lci, int n, std::vector<uint8_t> &out) {
++		char file[32];
++		snprintf(file, sizeof(file), "/BSX%04X-%d.bin", lci, n);
++		return read_file(dir + file, out);
++	});
++	next_poll = 0;
++	printf("BS-X: broadcast from %s\n", satdir.c_str());
++	set_feed(1);
++}
++
++void snes_bsx_poll()
++{
++	if (!feed) return;
++	uint64_t now = now_us();
++	if (now < next_poll) return;
++	next_poll = now + 2000;
++
++	spi_uio_cmd_cont(BSX_GET);
++	uint16_t w1 = spi_w(0), w2 = spi_w(0), w3 = spi_w(0), w4 = spi_w(0);
++	DisableIO();
++
++	BsxCoreState st;
++	st.ch[0] = w1 & 0x3FFF; st.gen[0] = w2 >> 8; st.free[0] = w2 & 0xFF;
++	st.ch[1] = w3 & 0x3FFF; st.gen[1] = w4 >> 8; st.free[1] = w4 & 0xFF;
++	if (!(w1 & 0x8000)) set_feed(1);   // the core was reloaded under us: on again
++
++	for (int s = 0; s < 2; s++) {
++		std::vector<uint8_t> b = feed->poll(st, s, now);
++		if (b.size() < 2) continue;
++		// byte 0 stream, byte 1 generation: the first 16-bit word {generation, stream} (SNES.sv)
++		if (b.size() & 1) b.push_back(0xFF);   // a part of a frame at the end is dropped by the core
++		user_io_set_index(BSX_INDEX);
++		user_io_set_download(1);
++		user_io_file_tx_data(b.data(), b.size());
++		user_io_set_download(0);
++	}
++}
+diff --git a/support/snes/bsx_feed.cpp b/support/snes/bsx_feed.cpp
+new file mode 100644
+index 0000000..ac38d6e
+--- /dev/null
++++ b/support/snes/bsx_feed.cpp
+@@ -0,0 +1,75 @@
++// Satellaview broadcast for the SNES core's receiver: see bsx_feed.h.
++#include <cstddef>
++#include "bsx_feed.h"
++
++void BsxFeed::reset()
++{
++	for (int s = 0; s < 2; s++) str[s] = Stream{0, 0, false, 0, {}, 0, 0, false, 0, 0};
++}
++
++bool BsxFeed::load(Stream &t, uint64_t now_us)
++{
++	t.file.clear();
++	if (!src(t.ch, t.n, t.file) || t.file.empty()) {
++		// past the last file: from the first again (Snes9x does the same)
++		t.file.clear();
++		if (t.n == 0 || !src(t.ch, t.n = 0, t.file) || t.file.empty()) {
++			t.n = 0;
++			t.frames = 0;
++			t.wait_until = now_us + RETRY_US;
++			return false;
++		}
++	}
++	t.frame = 0;
++	t.frames = (uint32_t)((t.file.size() + 21) / 22);
++	t.done = false;
++	return true;
++}
++
++std::vector<uint8_t> BsxFeed::poll(const BsxCoreState &st, int s, uint64_t now_us, int max_frames)
++{
++	std::vector<uint8_t> out;
++	Stream &t = str[s];
++	if (!t.known || st.ch[s] != t.ch || st.gen[s] != t.gen) {
++		// the BIOS picked a channel (or the core was reset): its files from the first
++		t = Stream{st.ch[s], st.gen[s], true, 0, {}, 0, 0, false, 0, t.sent};
++	}
++	if (!t.ch) return out;   // channel 0 is the time, the core answers it itself
++
++	if (t.done) {
++		if (st.free[s] < SLOTS) return out;          // not all read yet
++		if (!t.wait_until) { t.wait_until = now_us + GAP_US; return out; }
++		if (now_us < t.wait_until) return out;
++		t.done = false;
++		t.frames = 0;
++		t.wait_until = 0;
++		t.n++;
++	}
++	if (!t.frames) {
++		if (now_us < t.wait_until) return out;
++		if (!load(t, now_us)) return out;
++	}
++
++	uint32_t n = t.frames - t.frame;
++	if (n > st.free[s]) n = st.free[s];
++	if (max_frames >= 0 && n > (uint32_t)max_frames) n = (uint32_t)max_frames;
++	if (!n) return out;
++
++	out.reserve(2 + n * FRAME);
++	out.push_back((uint8_t)s);
++	out.push_back(t.gen);
++	for (uint32_t i = 0; i < n; i++, t.frame++) {
++		uint8_t status = 0;
++		if (t.frame == 0) status |= 0x10;
++		if (t.frame == t.frames - 1) status |= 0x80;
++		out.push_back(status);
++		size_t at = (size_t)t.frame * 22;
++		for (int b = 0; b < 22; b++) out.push_back(at + b < t.file.size() ? t.file[at + b] : 0xFF);
++	}
++	t.sent += n;
++	if (t.frame == t.frames) {
++		t.done = true;
++		t.wait_until = 0;
++	}
++	return out;
++}
+diff --git a/support/snes/bsx_feed.h b/support/snes/bsx_feed.h
+new file mode 100644
+index 0000000..4008cbf
+--- /dev/null
++++ b/support/snes/bsx_feed.h
+@@ -0,0 +1,69 @@
++// Satellaview broadcast for the SNES core's receiver (rtl/chip/BSX/BSX_BS.vhd).
++//
++// The core has a queue per stream; the BIOS picks a channel on each stream.
++// BsxFeed decides which frames go into which queue: for the channel a stream
++// is on, the channel's files one after another (BSXhhhh-0.bin, -1.bin, ...,
++// then from 0 again), each file one packet, cut into 22-byte frames with the
++// status byte 0x10 on the first and 0x80 on the last frame, as Snes9x does with
++// the same SatData files. Pure logic: the caller reads the core's state, asks
++// for frames, and writes them (bsx.cpp on the MiSTer, snes_sim in simulation).
++#ifndef BSX_FEED_H
++#define BSX_FEED_H
++
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++struct BsxCoreState {
++	uint16_t ch[2];     // the channel each stream is on (14 bits), 0 = time (the core's own)
++	uint8_t  gen[2];    // counts up each time the BIOS writes a channel
++	uint8_t  free[2];   // free frames in the queue (0-128)
++};
++
++class BsxFeed {
++public:
++	static const int FRAME = 23;     // status byte + 22 data bytes
++	static const int SLOTS = 128;    // frames per queue in the core
++	// a file of the broadcast: false if channel lci has no file n
++	typedef std::function<bool(uint16_t lci, int n, std::vector<uint8_t> &out)> Source;
++
++	explicit BsxFeed(Source src) : src(src) { reset(); }
++	void reset();
++
++	// The frames to write into stream s now (header: stream, generation), at
++	// most max_frames. Empty when nothing is due. now_us: a monotonic clock.
++	// The batch format is the one ioctl index 5 carries:
++	//   byte 0: stream (0/1), byte 1: generation, then n frames of 23 bytes.
++	std::vector<uint8_t> poll(const BsxCoreState &st, int s, uint64_t now_us, int max_frames = SLOTS);
++
++	// for tests and the log
++	int file_index(int s) const { return str[s].n; }
++	uint32_t frames_sent(int s) const { return str[s].sent; }
++
++	// A new packet on a channel waits until the previous one has been read
++	// (the queue is empty) and then this long: fullsnes, "the transmitter
++	// should not send new Packet Fragments (on the same Hardware Channel) for
++	// at least 1/60 seconds".
++	static const uint64_t GAP_US = 20000;
++	// a channel without files is tried again after this long
++	static const uint64_t RETRY_US = 1000000;
++
++private:
++	struct Stream {
++		uint16_t ch;
++		uint8_t gen;
++		bool known;                 // ch/gen seen at least once
++		int n;                      // file number in the channel's sequence
++		std::vector<uint8_t> file;  // the current packet
++		uint32_t frame;             // next frame of it
++		uint32_t frames;            // frames in it (0: none loaded)
++		bool done;                  // all of it written; the next waits for the gap
++		uint64_t wait_until;        // the gap, or the retry of a missing file
++		uint32_t sent;
++	};
++	Source src;
++	Stream str[2];
++	bool load(Stream &t, uint64_t now_us);
++};
++
++#endif
+diff --git a/support/snes/snes.cpp b/support/snes/snes.cpp
+index a252096..334ceae 100644
+--- a/support/snes/snes.cpp
++++ b/support/snes/snes.cpp
+@@ -9,6 +9,7 @@
+ #include "../../file_io.h"
+ #include "../../user_io.h"
+ #include "../../spi.h"
++#include "snes.h"
+ 
+ static uint8_t hdr[512];
+ 
+@@ -526,11 +527,15 @@ void snes_msu_init(const char* name)
+ 	}
+ 
+ 	msu_send_command((has_cd << 15) | MSU_CD_SET);
++
++	// Satellaview broadcast (bsx.cpp): on for BS-X games with SatData, off for everything else
++	snes_bsx_init(name);
+ }
+ 
+ void snes_poll(void)
+ {
+ 	static uint8_t last_req = 255;
++	snes_bsx_poll();
+ 	if (!has_cd) return;
+ 
+ 	// Detect incoming command via CD_GET (which we are repurposing for MSU1)
+diff --git a/support/snes/snes.h b/support/snes/snes.h
+index 1d8ad2b..a9807df 100644
+--- a/support/snes/snes.h
++++ b/support/snes/snes.h
+@@ -10,6 +10,9 @@ uint8_t* snes_get_header(fileTYPE *f);
+ void snes_patch_bs_header(fileTYPE *f, uint8_t *buf);
+ void snes_msu_init(const char* name);
+ void snes_poll(void);
++// Satellaview broadcast from SatData (bsx.cpp)
++void snes_bsx_init(const char *name);
++void snes_bsx_poll();
+ // Returns a malloc'd buffer of *out_size bytes; caller must free(). Returns NULL on failure.
+ uint8_t* snes_get_mirrored_rom(fileTYPE *f, uint32_t *out_size);
+ 
+-- 
+2.43.0
+

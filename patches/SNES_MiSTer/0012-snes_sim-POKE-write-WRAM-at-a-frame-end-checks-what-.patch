@@ -1,0 +1,40 @@
+From 368f393e4cc9db5b07bf16a732f47185bfaacc57 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 18:31:56 +0100
+Subject: [PATCH 12/14] snes_sim: POKE= (write WRAM at a frame end; checks what
+ an address shows)
+---
+ sim/snes_sim.cpp | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index 47fa1fa..9973232 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -768,6 +768,23 @@ int main(int argc, char **argv)
+ 				       (unsigned long long)fnv(fnv(FNV0, m.vram1.data(), m.vram1.size()), m.vram2.data(), m.vram2.size()),
+ 				       (unsigned long long)fnv(FNV0, m.aram.data(), m.aram.size()));
+ 				if (fd && getenv("FEED_LOG")) printf("  feed ch1 %04x gen %u free %u  ch2 %04x gen %u free %u  batches %u frames %u\n", t->bsx_ch1, t->bsx_gen1, t->bsx_free1, t->bsx_ch2, t->bsx_gen2, t->bsx_free2, fd->batches, fd->frames);
++				if (const char *pk = getenv("POKE")) {   // "FRAME:ADDR=VAL,ADDR=VAL" (hex WRAM): write WRAM once at the end of FRAME
++					int pf = atoi(pk);
++					const char *c = strchr(pk, ':');
++					if (frame == pf && c) {
++						std::string ps = c + 1;
++						for (size_t p = 0; p < ps.size(); ) {
++							size_t q = ps.find(',', p);
++							if (q == std::string::npos) q = ps.size();
++							unsigned a = 0, v = 0;
++							if (sscanf(ps.substr(p, q - p).c_str(), "%x=%x", &a, &v) == 2 && a < m.wram.size()) {
++								m.wram[a] = (uint8_t)v;
++								printf("  poke %05x = %02x\n", a, v);
++							}
++							p = q + 1;
++						}
++					}
++				}
+ 				if (score_slots && frame >= 2) {   // WATCH= (T2h): the score watch against WRAM, every frame
+ 					for (int i = 0; i < score_slots; i++) {
+ 						m.top->score_rd_idx = i; m.top->eval();
+-- 
+2.43.0
+

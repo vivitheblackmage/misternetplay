@@ -1,7 +1,7 @@
 From db07c2c1ff63efc51fb61717db308dc926e8ce32 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Mon, 16 Nov 2026 22:03:43 +0100
-Subject: [PATCH 47/52] netplay: the wire behind ao486's NE2000 (SPEC 15.2):
+Subject: [PATCH 047/106] netplay: the wire behind ao486's NE2000 (SPEC 15.2):
  the shared window at 0x1FF00000 published at core start (MAC, heartbeat,
  signature last), TX sent then acked, RX into the 16-slot ring, modes from the
  OSD (eth0/eth1/macvlan/tap, the A2065 host layer); called from

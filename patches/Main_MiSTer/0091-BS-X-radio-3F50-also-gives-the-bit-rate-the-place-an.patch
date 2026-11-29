@@ -1,0 +1,162 @@
+From 4832dafb7e5bdc6c11a4436866f30afc2ae32f2d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 17:48:16 +0100
+Subject: [PATCH 091/106] BS-X radio: $3F50 also gives the bit rate, the place
+ and 26 bands
+
+For the radio program's new look: after the 94 bytes as before (flags bit
+1 says so), the MP3's bit rate in its last frame (LE 16), the place in the
+song as 0-255, a byte, and 26 levels from the same FFT (124 bytes). An
+older program reads the first 94 as before.
+
+test_bsx_radio: the 26 bands (440 Hz and 660 Hz in theirs), the bit rate,
+the place.
+---
+ support/netplay/test/test_bsx_radio.cpp | 12 ++++++-
+ support/snes/bsx_radio.cpp              | 43 ++++++++++++++++---------
+ support/snes/bsx_radio.h                |  9 ++++--
+ 3 files changed, 46 insertions(+), 18 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_radio.cpp b/support/netplay/test/test_bsx_radio.cpp
+index 238c99d..50a28db 100644
+--- a/support/netplay/test/test_bsx_radio.cpp
++++ b/support/netplay/test/test_bsx_radio.cpp
+@@ -266,7 +266,17 @@ static void test_player()
+ 	// state, the song's number, where and how long, 16 levels, Latin-1 text
+ 	std::vector<uint8_t> p = BsxRadio::packet(1, n);
+ 	uint32_t sin = (uint32_t)(p.size() >= 94 ? p[90] | p[91] << 8 : 0), slen = (uint32_t)(p.size() >= 94 ? p[92] | p[93] << 8 : 0);
+-	CHECK(p.size() == 94 && sin == n.pos_ms / 1000 && slen == 3, "the packet: %zu bytes, %u s of %u", p.size(), sin, slen);
++	CHECK(p.size() == 124 && sin == n.pos_ms / 1000 && slen == 3, "the packet: %zu bytes, %u s of %u", p.size(), sin, slen);
++	// the wide analyzer's 26 bands (440 Hz in band 10, 660 Hz in 12), the bit
++	// rate, the place as 0-255
++	CHECK(n.levels26[10] > 16 && n.levels26[12] > 16 && n.levels26[23] < 8, "26 bands: 10 %u, 12 %u, 23 %u", n.levels26[10],
++	      n.levels26[12], n.levels26[23]);
++	if (p.size() == 124)
++	{
++		uint32_t kb = p[94] | p[95] << 8, at = p[96];
++		CHECK((p[16] & 2) && kb >= 32 && kb <= 320 && kb == n.kbps && at == n.pos_ms * 256 / 3030 && !memcmp(p.data() + 98, n.levels26, 26),
++		      "the packet's added fields: flags %u, %u kbps, place %u", p[16], kb, at);
++	}
+ 	const uint8_t *d = p.data();
+ 	uint32_t pos = d[8] | d[9] << 8 | d[10] << 16 | (uint32_t)d[11] << 24, len = d[12] | d[13] << 8;
+ 	CHECK(!memcmp(d, "NPRP", 4) && d[4] == 1 && d[5] == 2 && (d[6] | d[7] << 8) == serial && pos == n.pos_ms && len == 3030 &&
+diff --git a/support/snes/bsx_radio.cpp b/support/snes/bsx_radio.cpp
+index 71ea46d..14d89a9 100644
+--- a/support/snes/bsx_radio.cpp
++++ b/support/snes/bsx_radio.cpp
+@@ -58,6 +58,7 @@ void BsxRadio::tune(int station)
+ 	}
+ 	want_at = 0;
+ 	asked = 0;
++	kbps_now = 0;
+ 	memset(hist, 0, sizeof(hist));
+ 	in.clear();
+ 	synced = false;
+@@ -205,6 +206,7 @@ void BsxRadio::decode(size_t keep)
+ 		{
+ 			synced = true;
+ 			last_sound = ms_now();
++			kbps_now = info.bitrate_kbps;
+ 			push(pcm, ns, info.channels, info.sample_rate);
+ 		}
+ 	}
+@@ -408,22 +410,28 @@ void BsxRadio::now(Now *out)
+ 		im[i] = 0;
+ 	}
+ 	fft(re, im, N);
+-	for (int b = 0; b < 16; b++)
+-	{
+-		double lo = 40.0 * pow(400.0, b / 16.0), hi = 40.0 * pow(400.0, (b + 1) / 16.0);
+-		size_t k0 = (size_t)(lo * N / RATE), k1 = (size_t)(hi * N / RATE);
+-		if (k1 <= k0) k1 = k0 + 1;
+-		if (k1 > N / 2) k1 = N / 2;
+-		double best = 0;
+-		for (size_t k = k0; k < k1; k++)
++	auto bands = [&](int n, uint8_t *lv) {
++		for (int b = 0; b < n; b++)
+ 		{
+-			double m = sqrt(re[k] * re[k] + im[k] * im[k]) * 4.0 / N;   // (Hann's gain 1/2, one side)
+-			if (m > best) best = m;
++			double lo = 40.0 * pow(400.0, (double)b / n), hi = 40.0 * pow(400.0, (double)(b + 1) / n);
++			size_t k0 = (size_t)(lo * N / RATE), k1 = (size_t)(hi * N / RATE);
++			if (k1 <= k0) k1 = k0 + 1;
++			if (k1 > N / 2) k1 = N / 2;
++			double best = 0;
++			for (size_t k = k0; k < k1; k++)
++			{
++				double m = sqrt(re[k] * re[k] + im[k] * im[k]) * 4.0 / N;   // (Hann's gain 1/2, one side)
++				if (m > best) best = m;
++			}
++			double db = best > 0 ? 20.0 * log10(best) : -100.0;
++			int v = (int)((db + 54.0) * 32.0 / 54.0);
++			lv[b] = (uint8_t)(v < 0 ? 0 : v > 32 ? 32 : v);
+ 		}
+-		double db = best > 0 ? 20.0 * log10(best) : -100.0;
+-		int v = (int)((db + 54.0) * 32.0 / 54.0);
+-		out->levels[b] = (uint8_t)(v < 0 ? 0 : v > 32 ? 32 : v);
+-	}
++	};
++	bands(16, out->levels);
++	bands(26, out->levels26);
++	int kb = kbps_now;
++	out->kbps = (uint16_t)(kb < 0 ? 0 : kb > 65535 ? 65535 : kb);
+ }
+ 
+ // Latin-1 for the viewer's font: UTF-8's two-byte letters (C2/C3), ASCII, else '?'
+@@ -514,7 +522,7 @@ std::vector<uint8_t> BsxRadio::packet(int station, const Now &n)
+ 	                         (uint8_t)(n.serial & 0xFF), (uint8_t)(n.serial >> 8) };
+ 	for (uint32_t v : { n.pos_ms, n.len_ms })
+ 		for (int i = 0; i < 4; i++) d.push_back((uint8_t)(v >> (8 * i)));
+-	d.push_back(n.rows ? 1 : 0);
++	d.push_back((n.rows ? 1 : 0) | 2);             // bit 1: the fields after byte 94
+ 	d.push_back(0);
+ 	d.insert(d.end(), n.levels, n.levels + 16);
+ 	put_text(d, n.title, 28);
+@@ -525,5 +533,10 @@ std::vector<uint8_t> BsxRadio::packet(int station, const Now &n)
+ 		d.push_back((uint8_t)s);
+ 		d.push_back((uint8_t)(s >> 8));
+ 	}
++	d.push_back((uint8_t)(n.kbps & 0xFF));
++	d.push_back((uint8_t)(n.kbps >> 8));
++	d.push_back((uint8_t)(n.len_ms ? (uint64_t)n.pos_ms * 256 / n.len_ms > 255 ? 255 : (uint64_t)n.pos_ms * 256 / n.len_ms : 0));
++	d.push_back(0);
++	d.insert(d.end(), n.levels26, n.levels26 + 26);
+ 	return d;
+ }
+diff --git a/support/snes/bsx_radio.h b/support/snes/bsx_radio.h
+index f097f66..11d757b 100644
+--- a/support/snes/bsx_radio.h
++++ b/support/snes/bsx_radio.h
+@@ -51,6 +51,8 @@ public:
+ 		bool        rows = false;    // the server has the song's tracker rows
+ 		std::string title, artist, file;
+ 		uint8_t     levels[16] = {}; // 0-32, low to high
++		uint8_t     levels26[26] = {}; // the same in 26 bands (the radio's wide analyzer)
++		uint16_t    kbps = 0;        // the MP3's bit rate in its last frame (0: none yet)
+ 		long long   clock_ms = 0;    // the station's clock where the core plays (unix ms; 0 without one)
+ 	};
+ 	void now(Now *out);
+@@ -61,8 +63,10 @@ public:
+ 	// (1: rows), 1 byte, the 16 levels, the title and the artist (28
+ 	// characters each: Latin-1 as the viewer's font, spaces after), then the
+ 	// seconds into the song and its length (LE 16, for the program's clock:
+-	// the 65816 does not divide); 94 bytes, as the program reads them (a fast
+-	// channel's file: no packet header, as the server's $3F42)
++	// the 65816 does not divide); then (flags bit 1) the bit rate (LE 16),
++	// the place in the song as 0-255, a byte, and 26 levels (0-32); 124
++	// bytes, as the program reads them (a fast channel's file: no packet
++	// header, as the server's $3F42)
+ 	static std::vector<uint8_t> packet(int station, const Now &n);
+ 	// $3F51-$3F60, the tracker (the player's other look): channels 4g+1 to
+ 	// 4g+4 (g = the channel's offset from $3F51) of the song's rows around the
+@@ -109,6 +113,7 @@ private:
+ 	Song song;                                     // (song_m)
+ 	uint16_t serial = 0;                           // (song_m)
+ 	std::atomic<long long> want_at { 0 };
++	std::atomic<int> kbps_now { 0 };                // the decoder's last frame
+ 	long long asked = 0;                           // main thread: when it last asked
+ 	void ask_song(int station, long long t);       // the thread
+ 	// the song's rows (song_m): the server's "NPMR" after its 12-byte head,
+-- 
+2.43.0
+

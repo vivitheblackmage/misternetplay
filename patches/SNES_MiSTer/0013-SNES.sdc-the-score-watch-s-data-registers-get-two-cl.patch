@@ -1,0 +1,29 @@
+From 1201804fd1f6f7743b5d8b081c5f9099b81bc585 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 20:05:57 +0100
+Subject: [PATCH 13/14] SNES.sdc: the score watch's data registers get two
+ clocks from the SDRAM read buffer (DMA from ROM; SPEC 17.1)
+---
+ SNES.sdc | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/SNES.sdc b/SNES.sdc
+index 5a4f2b3..4863d76 100644
+--- a/SNES.sdc
++++ b/SNES.sdc
+@@ -64,3 +64,12 @@ set_false_path -hold -from [get_registers { emu|main|ss|ddr_do[*] emu|main|ss|ss
+ if {$::quartus(nameofexecutable) eq "quartus_fit"} {
+ 	set_max_delay -from [get_registers { emu|sdram|rbuf[*] }] -to [get_registers { emu|sdram|din[*][*]* }] 10.6
+ }
++
++# Score watch (ROADMAP 6F, rtl/score_watch.sv): its first registers take the
++# WRAM write data, which during a DMA from ROM comes straight from the SDRAM's
++# read buffer (the path above). The watch is passive and the games write their
++# scores with the CPU, not by DMA from ROM, so that one path gets two clocks: a
++# DMA write from ROM to a watched address may be seen with the bus's earlier
++# byte (SPEC 17.1).
++set_multicycle_path -setup -end 2 -from [get_registers { emu|sdram|rbuf[*] }] -to [get_registers { emu|hps_ext|score_watch|data_r[*] }]
++set_multicycle_path -hold  -end 1 -from [get_registers { emu|sdram|rbuf[*] }] -to [get_registers { emu|hps_ext|score_watch|data_r[*] }]
+-- 
+2.43.0
+

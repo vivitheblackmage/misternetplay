@@ -1,0 +1,28 @@
+From 6d23d19ee8ea58bc94e360fa62986784b0db1a70 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 22:29:46 +0100
+Subject: [PATCH 095/106] BS-X programs: loaded with their save (a .bs gets the
+ BIOS's record with the player's name, so the BIOS does not ask)
+---
+ support/snes/bsx.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index fef0056..68be0b1 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -309,7 +309,10 @@ static bool bsx_program_poll()
+ 		delete prog;
+ 		prog = nullptr;
+ 		netplay_set_off();
+-		user_io_file_tx(path.c_str(), 1, 0, 0, 0);   // (snes_bsx_init: the BS-X state is gone now)
++		// with its save, as a game picked in the OSD: a .bs gets the BIOS's
++		// record with the player's name (SPEC 16.7: the BIOS never asks), a
++		// game with battery RAM keeps it
++		user_io_file_tx(path.c_str(), 1, 1, 0, 0);   // (snes_bsx_init: the BS-X state is gone now)
+ 		return true;
+ 	}
+ 	}
+-- 
+2.43.0
+

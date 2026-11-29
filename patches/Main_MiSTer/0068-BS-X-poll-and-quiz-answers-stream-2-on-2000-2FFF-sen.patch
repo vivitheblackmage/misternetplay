@@ -1,0 +1,282 @@
+From b622524275b7b98939e00847fbdb9cda65c2635d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 18:02:53 +0100
+Subject: [PATCH 068/106] BS-X: poll and quiz answers (stream 2 on $2000-$2FFF)
+ sent to the server's POST /bsx/vote with the player's name
+---
+ support/netplay/netplay.cpp           |  9 +++++-
+ support/netplay/netplay.h             |  2 +-
+ support/netplay/test/test_bsx_net.cpp | 22 +++++++++++--
+ support/snes/bsx.cpp                  | 19 +++++++++--
+ support/snes/bsx_net.cpp              | 46 +++++++++++++++++++++++++--
+ support/snes/bsx_net.h                | 17 ++++++++--
+ 6 files changed, 102 insertions(+), 13 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index fc314a5..1bbffa4 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -187,7 +187,7 @@ static void split_hostport(const char *in, uint16_t def, char *host, size_t cap,
+ 
+ // Satellaview (support/snes/bsx.cpp, SPEC 16.4): netplay.ini's bsx= and the
+ // server for it. Reads the file itself: netplay does not run for BS-X games.
+-int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key)
++int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key, std::string *name)
+ {
+ 	Config c;
+ 	load_config(&c);
+@@ -197,6 +197,13 @@ int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key)
+ 	split_hostport(c.server, c.port, h, sizeof(h), port);
+ 	*host = h;
+ 	*key = c.key;
++	if (name)
++	{
++		char n[17];
++		snprintf(n, sizeof(n), "%s", c.name);
++		if (!*n) default_name(n, sizeof(n));
++		*name = n;
++	}
+ 	return 2;
+ }
+ 
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index 9cbe070..ca44529 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -22,7 +22,7 @@ bool netplay_take_file(const char *name, unsigned char index);   // user_io_file
+ // Satellaview (SPEC 16.4): netplay.ini's bsx=: 0 off, 1 SatData on the SD card,
+ // 2 the server's broadcast (host, port, key filled in)
+ #include <string>
+-int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key);
++int netplay_bsx_source(std::string *host, uint16_t *port, std::string *key, std::string *name = nullptr);
+ // the matchmaker (ROADMAP 6G): this core's room file for a room id ("" none)
+ bool netplay_room_file(const std::string &room_id, std::string *path);
+ bool netplay_neogeo_before(const char *name, int cd_en);
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index a7c7020..c45223a 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -14,6 +14,7 @@
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+ #include <atomic>
++#include <mutex>
+ #include <chrono>
+ #include <fstream>
+ #include <functional>
+@@ -205,6 +206,8 @@ static void test_fast()
+ 		return;
+ 	}
+ 	std::atomic<int> ch_asks{0}, missing_asks{0};
++	std::string vote_line;
++	std::mutex vote_mtx;
+ 	std::atomic<uint32_t> version{5};
+ 	std::atomic<bool> stop{false};
+ 	std::thread srv([&] {
+@@ -223,7 +226,13 @@ static void test_fast()
+ 			std::string r(req), line = r.substr(0, r.find('\r'));
+ 			std::string b;
+ 			int code = 200;
+-			if (line.find("GET /bsx/ch?") == 0)
++			if (line.find("POST /bsx/vote?") == 0)
++			{
++				std::lock_guard<std::mutex> g(vote_mtx);
++				vote_line = line;
++				b = "ok\n";
++			}
++			else if (line.find("GET /bsx/ch?") == 0)
+ 			{
+ 				ch_asks++;
+ 				if (line.find("lci=12288 ") != std::string::npos) b = body(1, {{bsx_file_key(0x3000, 0), "PICTURE"}});
+@@ -245,7 +254,7 @@ static void test_fast()
+ 		}
+ 	});
+ 	{
+-		BsxNet net("127.0.0.1", 47872, "k", 200);
++		BsxNet net("127.0.0.1", 47872, "k", 200, "Alex B");
+ 		check(wait_for([&] { return net.version() == 5; }, 3000), "fast: the broadcast arrives");
+ 		std::vector<uint8_t> got;
+ 		check(!net.file(0x3000, 0, got), "fast: not held before it is wanted");
+@@ -263,6 +272,15 @@ static void test_fast()
+ 		version = 6;
+ 		check(wait_for([&] { return net.version() == 6; }, 3000) && !net.file(0x3000, 0, got), "fast: a new broadcast forgets the channels");
+ 		printf("[bsx_net] fast: %d channel requests\n", ch_asks.load());
++		// a poll's answer: POST /bsx/vote with the channel and the name; others not sent
++		net.vote(0x3000);
++		net.vote(0x2012);
++		check(wait_for([&] { return net.voted() == 1; }, 3000), "vote: the server took the answer");
++		{
++			std::lock_guard<std::mutex> g(vote_mtx);
++			check(vote_line.find("POST /bsx/vote?key=k&ch=8210&name=Alex%20B ") == 0, "vote: the channel and the name");
++			printf("[bsx_net] vote: %s\n", vote_line.c_str());
++		}
+ 	}
+ 	stop = true;
+ 	srv.join();
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 79e2269..40ae84f 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -108,9 +108,9 @@ void snes_bsx_init(const char *name)
+ 		return;
+ 	}
+ 
+-	std::string host, key;
++	std::string host, key, player;
+ 	uint16_t port = 0;
+-	int src = netplay_bsx_source(&host, &port, &key);
++	int src = netplay_bsx_source(&host, &port, &key, &player);
+ 	if (!src) {
+ 		printf("BS-X: bsx=off in netplay.ini, the core's own broadcast\n");
+ 		set_feed(0);
+@@ -118,7 +118,7 @@ void snes_bsx_init(const char *name)
+ 	}
+ 	if (src == 2) {
+ 		printf("BS-X: asking the server %s:%u for its broadcast\n", host.c_str(), port);
+-		net = new BsxNet(host, port, key);
++		net = new BsxNet(host, port, key, 30000, player);
+ 	}
+ 
+ 	std::string dirs[2];
+@@ -232,6 +232,19 @@ void snes_bsx_poll()
+ 			}
+ 	}
+ 	if (!(w1 & 0x8000)) { DBG("feed was off (core reset?): on again"); set_feed(1); }   // the core was reloaded under us: on again
++	// a poll's or quiz's answer: the program tuned stream 2 to its channel
++	// (each tune counts: the generation changes)
++	{
++		static uint8_t vote_gen;
++		static bool vote_seen;
++		if (net && BsxNet::vote_channel(st.ch[1]) && (!vote_seen || st.gen[1] != vote_gen))
++		{
++			DBG("answer channel %04X", st.ch[1]);
++			net->vote(st.ch[1]);
++		}
++		vote_seen = true;
++		vote_gen = st.gen[1];
++	}
+ 	if (from_net && st.ch[0] != last_ch)
+ 	{
+ 		last_ch = st.ch[0];
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index bf7477d..87090a0 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -64,10 +64,12 @@ bool bsx_parse(const std::string &body, uint32_t *version, BsxFiles *out)
+ const uint16_t BsxNet::FAST_FIRST, BsxNet::FAST_LAST;
+ const size_t BsxNet::FAST_HELD;
+ const unsigned BsxNet::FAST_RETRY_MS;
++const uint16_t BsxNet::VOTE_FIRST, BsxNet::VOTE_LAST;
++const size_t BsxNet::VOTES_QUEUED;
+ 
+-BsxNet::BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms)
++BsxNet::BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms, const std::string &name)
+ 	: host(host), path_key("/bsx?key=" + http_url_enc(key.empty() ? "-" : key)),
+-	  path_ch("/bsx/ch?key=" + http_url_enc(key.empty() ? "-" : key)), port(port), interval_ms(interval_ms)
++	  path_ch("/bsx/ch?key=" + http_url_enc(key.empty() ? "-" : key)), name(name), port(port), interval_ms(interval_ms)
+ {
+ 	thr = std::thread([this] { run(); });
+ }
+@@ -129,6 +131,23 @@ void BsxNet::want(uint16_t lci)
+ 	cv.notify_all();
+ }
+ 
++void BsxNet::vote(uint16_t ch)
++{
++	if (!vote_channel(ch)) return;
++	{
++		std::lock_guard<std::mutex> g(mtx);
++		if (votes.size() >= VOTES_QUEUED) return;
++		votes.push_back(ch);
++	}
++	cv.notify_all();
++}
++
++unsigned BsxNet::voted()
++{
++	std::lock_guard<std::mutex> g(mtx);
++	return n_voted;
++}
++
+ unsigned BsxNet::fetched()
+ {
+ 	std::lock_guard<std::mutex> g(mtx);
+@@ -194,10 +213,31 @@ void BsxNet::run()
+ 			std::lock_guard<std::mutex> g(mtx);
+ 			wanted.pop_front();
+ 		}
++		// the answers to polls and quizzes
++		for (;;)
++		{
++			uint16_t ch;
++			{
++				std::lock_guard<std::mutex> g(mtx);
++				if (votes.empty() || quit) break;
++				ch = votes.front();
++				votes.pop_front();
++			}
++			std::string body;
++			std::string path = path_key + "&ch=" + std::to_string(ch) + "&name=" + http_url_enc(name);
++			path.replace(0, 4, "/bsx/vote");   // "/bsx?key=" -> "/bsx/vote?key="
++			int code = http_request(host, port, "POST", path, "", "application/x-www-form-urlencoded", &body, 4096, [this] { return stopping(); });
++			if (code == 200)
++			{
++				std::lock_guard<std::mutex> g(mtx);
++				n_voted++;
++			}
++			else printf("BS-X: the server did not take the answer on channel %04X (%d)\n", ch, code);
++		}
+ 		if (std::chrono::steady_clock::now() < next_poll)
+ 		{
+ 			std::unique_lock<std::mutex> lk(mtx);
+-			cv.wait_until(lk, next_poll, [this] { return quit || !wanted.empty(); });
++			cv.wait_until(lk, next_poll, [this] { return quit || !wanted.empty() || !votes.empty(); });
+ 			continue;
+ 		}
+ 		next_poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index 9e3d30d..17ae50c 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -40,7 +40,7 @@ class BsxNet {
+ public:
+ 	static const size_t BODY_MAX = (4 << 20) + 4096;
+ 
+-	BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms = 30000);
++	BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms = 30000, const std::string &name = "");
+ 	~BsxNet();                       // stops and joins the thread
+ 
+ 	uint32_t version();              // 0 until the first broadcast has arrived
+@@ -59,8 +59,18 @@ public:
+ 	void want(uint16_t lci);
+ 	unsigned fetched();              // fast channels fetched so far
+ 
++	// A poll's or quiz's answer (ROADMAP 6K I6): a program tunes stream 2 to
++	// an answer channel ($2000-$2FFF); vote() sends it to POST
++	// /bsx/vote?key=<key>&ch=<channel>&name=<the player's name> on the thread
++	// (at most VOTES_QUEUED waiting; one the server refuses is dropped).
++	static const uint16_t VOTE_FIRST = 0x2000, VOTE_LAST = 0x2FFF;
++	static const size_t VOTES_QUEUED = 8;
++	static bool vote_channel(uint16_t ch) { return ch >= VOTE_FIRST && ch <= VOTE_LAST; }
++	void vote(uint16_t ch);
++	unsigned voted();                // answers the server took
++
+ private:
+-	std::string host, path_key, path_ch;
++	std::string host, path_key, path_ch, name;
+ 	uint16_t port;
+ 	unsigned interval_ms;
+ 	std::mutex mtx;
+@@ -72,7 +82,8 @@ private:
+ 	std::map<uint16_t, std::vector<uint8_t>> chans;
+ 	std::deque<uint16_t> chan_order, wanted;
+ 	std::map<uint16_t, std::chrono::steady_clock::time_point> refused;
+-	unsigned n_fetched = 0;
++	unsigned n_fetched = 0, n_voted = 0;
++	std::deque<uint16_t> votes;
+ 	std::thread thr;
+ 	void fetch(uint16_t lci);
+ 	void run();
+-- 
+2.43.0
+

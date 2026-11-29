@@ -1,7 +1,7 @@
 From b1ce6c0e345fd1f9f15691e65d30e8846da4d61d Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Mon, 16 Nov 2026 23:16:24 +0100
-Subject: [PATCH 48/52] netplay: ao486 NE2000 transmit from the core's 8-slot
+Subject: [PATCH 048/106] netplay: ao486 NE2000 transmit from the core's 8-slot
  ring (frame S in slot S % 8, lengths at 0x2C40, frames at 0x3000), every
  sequence up to the request, done written after; the single buffer at 0x2000
  that the PR's daemon reads stays empty (seen on hardware); T3e

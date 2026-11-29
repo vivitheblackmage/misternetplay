@@ -19,3 +19,8 @@ __pycache__/
 /research/roms/
 /NeoGeo_MiSTer/
 /ao486_MiSTer/
+
+# Logs of long jobs (tools/job.sh, tools/seed_sweep.sh); read by tools/recover.sh
+/runs/
+/server/netplay-server
+/server/netplay-server.exe

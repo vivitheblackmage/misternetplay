@@ -130,10 +130,10 @@ func TestSwitchRoom(t *testing.T) {
 			t.Fatalf("member %d: %q", i, got)
 		}
 	}
-	if got := regCore(t, r, addr(18), "*", "join", md5A, "AO486"); got != "ERR no room with this game" {
+	if got := regCore(t, r, addr(18), "*", "join", md5A, "AO486"); got != "ERR\tno room with this game" {
 		t.Fatalf("ninth by *: %q", got)
 	}
-	if got := regCore(t, r, addr(18), "aaaaaaaa", "join", md5A, "AO486"); got != "ERR room is full" {
+	if got := regCore(t, r, addr(18), "aaaaaaaa", "join", md5A, "AO486"); got != "ERR\troom is full" {
 		t.Fatalf("ninth by room: %q", got)
 	}
 
@@ -171,7 +171,7 @@ func TestSwitchOnlyAo486(t *testing.T) {
 	if got := reg(t, r, addr(2), "aaaaaaaa", "join", md5A); got != "OK\tjoin\tpaired\taaaaaaaa" {
 		t.Fatalf("arcade: %q", got)
 	}
-	if got := reg(t, r, addr(3), "aaaaaaaa", "join", md5A); got != "ERR room is full" {
+	if got := reg(t, r, addr(3), "aaaaaaaa", "join", md5A); got != "ERR\troom is full" {
 		t.Fatalf("arcade third: %q", got)
 	}
 	if r.rooms["aaaaaaaa"].sw != nil {
@@ -179,7 +179,7 @@ func TestSwitchOnlyAo486(t *testing.T) {
 	}
 	// a wrong key is refused for ao486 too
 	pkt := ctrlPrefix + strings.Join([]string{"REG", "wrong", "bbbbbbbb", "host", "p", "10.0.0.1:1", "AO486", md5A, "LAN"}, "\t")
-	if out := r.control(pkt, addr(4), time.Now()); !strings.Contains(out[0].msg, "ERR wrong key") {
+	if out := r.control(pkt, addr(4), time.Now()); !strings.Contains(out[0].msg, "ERR\twrong key") {
 		t.Fatalf("wrong key: %q", out[0].msg)
 	}
 	// an ao486 room id is not taken over by another core, nor the other way round

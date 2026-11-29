@@ -1,0 +1,125 @@
+From f0ea6a91384bc881bbcf0e8be8a183796e52c5c0 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 29 Nov 2026 17:08:59 +0100
+Subject: [PATCH 104/106] BS-X: a fast channel asked with more=1, the channels
+ after it in its group held from the same answer
+
+A program's parts (the fight's seven) were one connection each, TCP and TLS, one after the other. The server sends the channels after the one asked for with it (up to 16, about 256 KB); an older server sends only the one. T3: one request serves a group of three.
+---
+ support/netplay/test/test_bsx_net.cpp | 19 +++++++++++++++++--
+ support/snes/bsx_net.cpp              | 26 ++++++++++++++++++--------
+ support/snes/bsx_net.h                |  5 +++--
+ 3 files changed, 38 insertions(+), 12 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 66c2e17..83583f9 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -200,7 +200,10 @@ static void test_room_index()
+ // forgets the fetched ones. A fast channel is asked with the player's name
+ // (and member ticket), as the live ones: a server that needs a member card
+ // refuses a request without, and the arena counts a player in from its parts
+-// (bsx_duel.go). Against a small HTTP server in this test.
++// (bsx_duel.go). It asks with more=1: the server sends the channels after it
++// in its group with it (a program's parts, asked for one after the other),
++// and they are held as fetched, so one request serves them all.
++// Against a small HTTP server in this test.
+ static void test_fast()
+ {
+ 	int ls = socket(AF_INET, SOCK_STREAM, 0);
+@@ -254,7 +257,9 @@ static void test_fast()
+ 			else if (line.find("GET /bsx/ch?") == 0)
+ 			{
+ 				ch_asks++;
+-				if (line.find("lci=12288&name=Alex%20B ") != std::string::npos) b = body(1, {{bsx_file_key(0x3000, 0), "PICTURE"}});
++				if (line.find("lci=12288&more=1&name=Alex%20B ") != std::string::npos) b = body(1, {{bsx_file_key(0x3000, 0), "PICTURE"}});
++				else if (line.find("lci=12304&more=1&") != std::string::npos)   // $3010 and the two after it in one answer
++					b = body(1, {{bsx_file_key(0x3010, 0), "PART0"}, {bsx_file_key(0x3011, 0), "PART1"}, {bsx_file_key(0x3012, 0), "PART2"}, {bsx_file_key(0x0200, 0), "NOT FAST"}});
+ 				else { code = 404; missing_asks++; }
+ 			}
+ 			else if (line.find("GET /bsx?") == 0)
+@@ -288,6 +293,16 @@ static void test_fast()
+ 		net.want(0x3001);
+ 		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+ 		check(missing_asks == 1 && ch_asks == 2 && net.fetched() == 1, "fast: a missing channel is not asked again at once, nothing else asked");
++		// a group: the first asked, the rest with it, not asked again
++		int asks = ch_asks;
++		net.want(0x3010);
++		check(wait_for([&] { return net.fetched() == 4; }, 3000), "fast: a group's channels with its first");
++		net.want(0x3011);
++		net.want(0x3012);
++		std::this_thread::sleep_for(std::chrono::milliseconds(300));
++		check(ch_asks == asks + 1 && net.file(0x3011, 0, got) && std::string(got.begin(), got.end()) == "PART1" &&
++		      net.file(0x3012, 0, got) && std::string(got.begin(), got.end()) == "PART2" && !net.file(0x0200, 0, got),
++		      "fast: the rest of the group held, one request for all (not a broadcast's channel)");
+ 		version = 6;
+ 		check(wait_for([&] { return net.version() == 6; }, 3000) && !net.file(0x3000, 0, got), "fast: a new broadcast forgets the channels");
+ 		printf("[bsx_net] fast: %d channel requests\n", ch_asks.load());
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 678b5d6..87088f4 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -196,26 +196,36 @@ unsigned BsxNet::fetched()
+ // fetch: one fast channel from the server (on the thread), with the player's
+ // name and member ticket as the live channels: a server that needs a member
+ // card refuses a request without, and the arena counts a player in from the
+-// first of its parts, so the others see them while their program still loads
++// first of its parts, so the others see them while their program still loads.
++// more=1: the server sends the channels after it in its group with it (a
++// program's parts, which it asks for one after the other), all held here, so
++// one connection serves them instead of one each
+ void BsxNet::fetch(uint16_t lci)
+ {
+ 	std::string body;
+-	int code = get(path_ch + "&lci=" + std::to_string(lci) + who(), &body);
++	int code = get(path_ch + "&lci=" + std::to_string(lci) + "&more=1" + who(), &body);
+ 	uint32_t v = 0;
+ 	BsxFiles got;
+ 	std::lock_guard<std::mutex> g(mtx);
+-	auto it = got.end();
+-	if (code == 200 && bsx_parse(body, &v, &got) && (it = got.find(bsx_file_key(lci, 0))) != got.end())
++	if (code == 200 && bsx_parse(body, &v, &got) && got.count(bsx_file_key(lci, 0)))
+ 	{
+-		chans[lci].swap(it->second);
+-		chan_order.push_back(lci);
++		auto hold = [&](uint16_t c, std::vector<uint8_t> &d) {
++			if (!chans.count(c)) chan_order.push_back(c);
++			chans[c].swap(d);
++			refused.erase(c);
++			n_fetched++;
++		};
++		hold(lci, got[bsx_file_key(lci, 0)]);
++		for (auto &f : got)
++		{
++			uint16_t c = f.first >> 16;
++			if ((f.first & 0xFFFF) == 0 && c != lci && fast(c)) hold(c, f.second);
++		}
+ 		while (chan_order.size() > FAST_HELD)
+ 		{
+ 			chans.erase(chan_order.front());
+ 			chan_order.pop_front();
+ 		}
+-		refused.erase(lci);
+-		n_fetched++;
+ 	}
+ 	else
+ 	{
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index 8594a84..2f42d95 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -54,8 +54,9 @@ public:
+ 	unsigned answers();              // 200 and 304 answers so far (tests)
+ 
+ 	// A running program's fast channels (ROADMAP 6K I2): its pictures are not
+-	// in the broadcast; want() asks GET /bsx/ch?key=<key>&lci=<channel> for one
+-	// on the thread, and file(lci, 0) has it from then on (the newest
++	// in the broadcast; want() asks GET /bsx/ch?key=<key>&lci=<channel>&more=1
++	// for one on the thread (the server sends the channels after it in its
++	// group with it, held as fetched too), and file(lci, 0) has it from then on (the newest
+ 	// FAST_HELD; all forgotten when the broadcast changes). A channel the
+ 	// server does not have is asked again after FAST_RETRY_MS at the earliest.
+ 	static const uint16_t FAST_FIRST = 0x3000, FAST_LAST = 0x3EFF;
+-- 
+2.43.0
+

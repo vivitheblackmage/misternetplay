@@ -1,8 +1,8 @@
 From 55c58d120e42ece92ee07ece031ec3b1ae1716df Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Thu, 5 Nov 2026 17:35:54 +0100
-Subject: [PATCH] netplay: clear DSP registers on reset; real timing for the
- SDRAM bypass
+Subject: [PATCH 04/14] netplay: clear DSP registers on reset; real timing for
+ the SDRAM bypass
 
 A ROM reload resets the core but left the DSP register RAM from the last
 game. The SPC driver reads it, so the sound program took another path and

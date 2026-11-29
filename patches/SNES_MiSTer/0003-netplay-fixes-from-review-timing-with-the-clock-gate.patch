@@ -1,7 +1,7 @@
 From 2a3ff5c49f79055fb856da95e686e5c77f296d5e Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Wed, 4 Nov 2026 00:40:27 +0100
-Subject: [PATCH] netplay: fixes from review, timing with the clock gate
+Subject: [PATCH 03/14] netplay: fixes from review, timing with the clock gate
 
 Ticks count only after RESET_N rises (the core leaves reset at the PPU's
 next HVCNT_ATZERO, up to two frames after PRIME), so frame 0 starts at

@@ -15,3 +15,5 @@ patches/ao486_MiSTer/*.patch -text
 # the ao486 DOS drivers are third-party files carried byte for byte (tools/third-party.md5)
 tools/ao486/dos/crynwr/** -text
 tools/ao486/dos/pdipx/** -text
+# the server's Windows batch files keep CRLF (cmd.exe)
+server/*.bat text eol=crlf

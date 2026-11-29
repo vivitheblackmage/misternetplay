@@ -1,0 +1,1350 @@
+From c13ea594374e43bfb2cfaffc00f0f317da04d3a8 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Thu, 26 Nov 2026 20:24:43 +0100
+Subject: [PATCH 098/106] BS-X programs streamed, and the broadcast's clock to
+ the core's RTC
+
+A program of the broadcast list starts once its game file and the first
+16 MB of its .msu are there, instead of after every file: the rest comes
+while it plays. The .msu goes into the MSU-1 data in DDR3 as it arrives
+(zeros where it is not yet, the core's 8 MB gap at 0x22000000 skipped),
+a track the core asks for is fetched first and kept 8 MB ahead of where
+it plays, mounted once 1 MB is there, and a sector not there yet is asked
+for again at the next poll. Files are written a megabyte at a time: the
+MiSTer mounts its cards sync, where 8 KB writes went at 0.45 MB/s.
+
+BsxNet asks /bsx/clock (the server's time and its zone's offset) and,
+while a BS-X game runs with the server, send_rtc gives the core's RTC
+that time (one hook in user_io.cpp), so the time channel is the same on
+every MiSTer.
+
+test_bsx_radio takes whole sectors only: one taken short was filled with
+silence the clock does not count, which made the rows check flaky.
+---
+ support/netplay/test/test_bsx_net.cpp     |  27 +-
+ support/netplay/test/test_bsx_program.cpp | 104 ++++-
+ support/netplay/test/test_bsx_radio.cpp   |   5 +-
+ support/snes/bsx.cpp                      |  38 +-
+ support/snes/bsx_net.cpp                  |  65 +++-
+ support/snes/bsx_net.h                    |  20 +-
+ support/snes/bsx_program.cpp              | 449 +++++++++++++++++++---
+ support/snes/bsx_program.h                |  92 ++++-
+ support/snes/snes.cpp                     | 109 +++++-
+ support/snes/snes.h                       |   5 +
+ user_io.cpp                               |   3 +-
+ 11 files changed, 823 insertions(+), 94 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 9e410a0..789cd2b 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -107,7 +107,7 @@ static void test_server(const char *bin)
+ 	char tmpl[] = "/tmp/test_bsx_net.XXXXXX";
+ 	std::string dir = mkdtemp(tmpl);
+ 	std::string ini = dir + "/netplay-server.ini";
+-	std::ofstream(ini) << "port=47871\nkey=test key\nbsx=on\nbsx_welcome=Hello from T3\n";   // (a new ini has Satellaview off)
++	std::ofstream(ini) << "port=47871\nkey=test key\nbsx=on\nbsx_welcome=Hello from T3\nbsx_tz=Asia/Tokyo\n";   // (a new ini has Satellaview off)
+ 
+ 	// the server's own export is what Main must end up holding
+ 	int st = 0;
+@@ -138,6 +138,14 @@ static void test_server(const char *bin)
+ 		check(!net.file(0x121, 1, none) && !net.file(0x200, 0, none), "server: no file that was not sent");
+ 		std::string msg = read_file(dir + "/exp/BSX0121-0.bin");
+ 		check(msg.find("Hello from T3") != std::string::npos, "server: the welcome text from the ini");
++		// the broadcast's clock (bsx_tz=Asia/Tokyo): this machine's time, Tokyo's offset
++		long long skew = 0;
++		int off = 0;
++		unsigned serial = 0;
++		bool known = wait_for([&] { return net.clock(&skew, &off, &serial); }, 5000);
++		char what[120];
++		snprintf(what, sizeof(what), "server: the broadcast's clock (%lld ms, %d s, serial %u)", skew, off, serial);
++		check(known && llabs(skew) < 2000 && off == 9 * 3600 && serial == 1, what);
+ 		uint32_t v = net.version();
+ 		check(wait_for([&] { return net.answers() >= 4; }, 5000) && net.version() == v, "server: unchanged broadcast (304), same version");
+ 		printf("[bsx_net] version %u, %d files, %u answers\n", v, found, net.answers());
+@@ -307,9 +315,26 @@ static void test_fast()
+ 	close(ls);
+ }
+ 
++// the clock's answer and the RTC's time from it
++static void test_clock()
++{
++	long long ms = 0;
++	int off = 0;
++	check(bsx_clock_parse("NPCK1\t1795710219088\t3600\tEurope/Stockholm\n", &ms, &off) && ms == 1795710219088LL && off == 3600, "clock: parsed");
++	const char *bad[] = { "NPCK2\t1795710219088\t3600\tX\n", "NPCK1\t12\t0\tX\n", "NPCK1\t1795710219088\t60000\tX\n", "NPCK1\tx\t0\tX\n", "" };
++	for (const char *b : bad) check(!bsx_clock_parse(b, &ms, &off), "clock: one refused");
++	struct tm tm;
++	bsx_clock_tm(1795710219, 1500, 9 * 3600, &tm);   // 2026-11-26 16:23:39 UTC, 2 s on, Tokyo: Friday 01:23:41
++	check(tm.tm_year == 126 && tm.tm_mon == 10 && tm.tm_mday == 27 && tm.tm_hour == 1 && tm.tm_min == 23 && tm.tm_sec == 41 && tm.tm_wday == 5,
++	      "clock: Tokyo's time");
++	bsx_clock_tm(1795710219, -1500, -5 * 3600, &tm);
++	check(tm.tm_mday == 26 && tm.tm_hour == 11 && tm.tm_sec == 37, "clock: behind, west of UTC");
++}
++
+ int main()
+ {
+ 	test_parse();
++	test_clock();
+ 	test_room_index();
+ 	test_fast();
+ 	const char *srv = getenv("NP_BSX_SERVER");
+diff --git a/support/netplay/test/test_bsx_program.cpp b/support/netplay/test/test_bsx_program.cpp
+index 9757aa0..bec7d00 100644
+--- a/support/netplay/test/test_bsx_program.cpp
++++ b/support/netplay/test/test_bsx_program.cpp
+@@ -1,9 +1,14 @@
+ // T3x (SPEC 16.8): Main's fetch of a broadcast list program
+ // (support/snes/bsx_program.cpp). The manifest and the folder name; with
+ // NP_BSX_SERVER (a netplay-server binary) against the real server: a program
+-// fetched whole into Programs/<title>/, fetched again only when a file
+-// changed, a cut download going on from its .part with Range, an unknown
+-// program, a wrong key, off the air, and stopping quickly.
++// fetched whole into Programs/<title>/ in writes of a megabyte, fetched again
++// only when a file changed, a cut download going on from its .part with
++// Range, an unknown program, a wrong key, off the air, and stopping quickly;
++// streamed (research/msu-stromning-och-klockan.md): its game READY once the
++// game file and the .msu's first 16 MB are there, a track the core asks for
++// fetched before the rest of the .msu, the .msu in a DDR3 stand-in as it
++// comes (zeros where it is not yet, the core's 8 MB gap at 0x22000000 left
++// alone), and from the card the second time.
+ #include <fcntl.h>
+ #include <signal.h>
+ #include <stdio.h>
+@@ -96,11 +101,17 @@ static pid_t run_server(const char *bin, const std::string &ini)
+ 
+ static BsxProgramGet::State wait_done(BsxProgramGet &g, int ms)
+ {
+-	for (int t = 0; t < ms && g.state() == BsxProgramGet::RUNNING; t += 20)
++	for (int t = 0; t < ms && (g.state() == BsxProgramGet::RUNNING || g.state() == BsxProgramGet::READY); t += 20)
+ 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+ 	return g.state();
+ }
+ 
++static bool wait_for(const std::function<bool()> &c, int ms)
++{
++	for (int t = 0; t < ms && !c(); t += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
++	return c();
++}
++
+ static std::string md5_of(const std::string &path)
+ {
+ 	std::string cmd = "md5sum '" + path + "'";
+@@ -110,6 +121,87 @@ static std::string md5_of(const std::string &path)
+ 	return std::string(buf, strnlen(buf, 32));
+ }
+ 
++// a streamed program: a .msu larger than the start, two tracks
++static void test_stream(const std::string &dir, const std::string &games, uint16_t port)
++{
++	const uint64_t MSU = 40u << 20;
++	std::string prog = dir + "/bsx/programs/Stream";
++	mkdir(prog.c_str(), 0755);
++	std::vector<std::pair<std::string, std::string>> files = {
++		{ "Stream.sfc", noise(200000, 11) }, { "Stream.msu", noise(MSU, 12) },
++		{ "Stream-1.pcm", noise(3u << 20, 13) }, { "Stream-2.pcm", noise(600000, 14) } };
++	for (auto &f : files) write_file(prog + "/" + f.first, f.second);
++	std::string id = md5_of(prog + "/Stream.sfc"), local = games + "/Programs/Stream";
++	auto never = [] { return false; };
++	CHECK(wait_for([&] { return http_request("127.0.0.1", port, "GET", "/bsx/program?key=test%20key&id=" + id, "", nullptr, nullptr, 1 << 16, never) == 200; }, 5000),
++	      "stream: the server has it");
++	CHECK(BsxProgramGet::ddr_offset(0x20600000, 5) == 5 && BsxProgramGet::ddr_offset(0x21F00000, 0xFFFFF) == 0xFFFFF &&
++	      BsxProgramGet::ddr_offset(0x21F00000, 0x100000) == 0x900000 && BsxProgramGet::ddr_offset(0x22800000, 0x100000) == 0x100000,
++	      "stream: the DDR3 gap at 0x22000000");
++
++	// the DDR3 stand-in: the .msu from 24 MB below the gap, the gap after it
++	const uint32_t phys = 0x22000000u - (24u << 20);
++	auto ddr_ok = [&](const std::vector<uint8_t> &m, uint64_t upto, std::string *why) {
++		const std::string &d = files[1].second;
++		for (uint64_t o = 0; o < MSU; o++)
++		{
++			uint8_t want = o < upto ? (uint8_t)d[o] : 0;
++			if (m[BsxProgramGet::ddr_offset(phys, o)] != want) { *why = "at " + std::to_string(o); return false; }
++		}
++		for (uint64_t o = 24u << 20; o < (24u << 20) + 0x800000u; o++)
++			if (m[o] != 0xAA) { *why = "the gap written at " + std::to_string(o); return false; }
++		return true;
++	};
++	BsxProgramGet::test_rate = 8u << 20;
++	{
++		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++		CHECK(wait_for([&] { return g.state() != BsxProgramGet::RUNNING; }, 20000) && g.state() == BsxProgramGet::READY,
++		      "stream: READY (%d %s)", (int)g.state(), g.message().c_str());
++		CHECK(g.need() == 200000 + BsxProgramGet::HEAD && g.head_done() == g.need() && g.done() < g.total() && g.game_path() == local + "/Stream.sfc" &&
++		      read_file(local + "/Stream.sfc") == files[0].second, "stream: the game and 16 MB first (%llu of %llu, all %llu)",
++		      (unsigned long long)g.head_done(), (unsigned long long)g.need(), (unsigned long long)g.total());
++		uint8_t b[1024];
++		uint64_t size = 0;
++		CHECK(g.has_msu() && g.msu_size() == MSU && g.track(1, &size) && size == (3u << 20) && g.track(2, nullptr) && !g.track(3, nullptr),
++		      "stream: its .msu and tracks 1 and 2");
++		CHECK(g.track_read(1, 0, b, sizeof(b)) == 0 && !g.track_ready(1), "stream: track 1 not there yet");
++
++		std::vector<uint8_t> mem((size_t)MSU + 0x800000u, 0xAA);
++		g.attach_ddr(mem.data(), phys);
++		// the .msu coming straight into DDR3 now: only the track's turn stops it
++		CHECK(wait_for([&] { return g.ddr_filled() > BsxProgramGet::HEAD + (4u << 20); }, 10000), "stream: the .msu into DDR3 as it comes");
++		g.track_want(2);
++		bool ready2 = wait_for([&] { return g.track_ready(2); }, 5000);
++		CHECK(ready2 && g.ddr_filled() < MSU, "stream: track 2 before the rest of the .msu (%llu MB in DDR3)",
++		      (unsigned long long)(g.ddr_filled() >> 20));
++		CHECK(g.track_read(2, 0, b, sizeof(b)) == sizeof(b) && memcmp(b, files[3].second.data(), sizeof(b)) == 0, "stream: track 2's start");
++		CHECK(g.track_read(2, 600000 - 100, b, sizeof(b)) == sizeof(b) && memcmp(b, files[3].second.data() + 600000 - 100, 100) == 0 &&
++		      b[100] == 0 && b[1023] == 0, "stream: track 2's end, zeros after it");
++		// what is not there yet is zeros (once the place is cleared)
++		uint64_t at = 0;
++		bool zeros = wait_for([&] { at = g.ddr_filled(); return mem[BsxProgramGet::ddr_offset(phys, MSU - 1)] == 0 || at >= MSU; }, 10000);
++		CHECK(zeros && (at >= MSU || mem[BsxProgramGet::ddr_offset(phys, MSU - 1)] == 0), "stream: zeros past what is there");
++		CHECK(wait_done(g, 30000) == BsxProgramGet::DONE && wait_for([&] { return g.ddr_filled() == MSU; }, 10000), "stream: done (%s)", g.message().c_str());
++		std::string why;
++		CHECK(ddr_ok(mem, MSU, &why), "stream: DDR3 has the .msu, the gap left alone (%s)", why.c_str());
++		bool same = true;
++		for (auto &f : files) same &= read_file(local + "/" + f.first) == f.second;
++		CHECK(same && g.fetched() == 4, "stream: the files are the server's (%u fetched)", g.fetched());
++		CHECK(g.flushes() <= 4 + 44, "stream: %u writes for 44 MB", g.flushes());
++	}
++	// the second time: from the card, DDR3 too
++	BsxProgramGet::test_rate = 0;
++	{
++		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++		CHECK(wait_for([&] { return g.state() != BsxProgramGet::RUNNING; }, 10000) && g.fetched() == 0, "again: READY with nothing fetched");
++		std::vector<uint8_t> mem((size_t)MSU + 0x800000u, 0xAA);
++		g.attach_ddr(mem.data(), phys);
++		CHECK(g.track_ready(1) && wait_for([&] { return g.ddr_filled() == MSU; }, 10000), "again: tracks there, DDR3 from the card");
++		std::string why;
++		CHECK(ddr_ok(mem, MSU, &why), "again: DDR3 has the .msu (%s)", why.c_str());
++	}
++}
++
+ static void test_server(const char *bin)
+ {
+ 	char tmpl[] = "/tmp/test_bsx_program.XXXXXX";
+@@ -148,6 +240,8 @@ static void test_server(const char *bin)
+ 		for (auto &f : files) same &= read_file(local + "/" + f.first) == f.second;
+ 		CHECK(same, "fetch: the files are the server's");
+ 		CHECK(read_file(local + "/.netplay-tags").find("Test Game-2.pcm\t") != std::string::npos, "fetch: the tags kept");
++		// a megabyte at a time (8 KB writes to a card mounted sync were 0.45 MB/s)
++		CHECK(g.flushes() <= 8, "fetch: %u writes for about 4 MB", g.flushes());
+ 	}
+ 	{
+ 		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
+@@ -202,6 +296,8 @@ static void test_server(const char *bin)
+ 		long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+ 		CHECK(ms < 3000, "stop: %ld ms", ms);
+ 	}
++	test_stream(dir, games, port);
++
+ 	// off the air: a time that is not now (all days but today, an hour long, 12 hours away)
+ 	kill(srv, SIGTERM);
+ 	waitpid(srv, nullptr, 0);
+diff --git a/support/netplay/test/test_bsx_radio.cpp b/support/netplay/test/test_bsx_radio.cpp
+index ca754b6..ee3499b 100644
+--- a/support/netplay/test/test_bsx_radio.cpp
++++ b/support/netplay/test/test_bsx_radio.cpp
+@@ -465,7 +465,10 @@ static void test_modules()
+ 		auto t0 = std::chrono::steady_clock::now();
+ 		while (l.size() < upto && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
+ 		{
+-			if (!r.buffered()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
++			// a whole sector only: one taken short is filled with silence the
++			// clock does not count (libxmp under the sanitizers can be slower
++			// than this loop), and the samples here would run ahead of it
++			if (r.buffered() < 256) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
+ 			r.sector(sec);
+ 			size_t at = 0;
+ 			if (l.empty() && !hdr) { hdr = !memcmp(sec, "MSU1", 4); at = 8; }
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 68be0b1..7c2482f 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -279,8 +279,9 @@ static bool matchmaker(uint16_t ch)
+ }
+ 
+ // bsx_program_poll: a program being fetched: its progress now and then, and
+-// once it is all there its game loaded (netplay off: one player). True when
+-// that load was started.
++// once its start is there its game loaded (netplay off: one player); the
++// program goes on fetching while it plays (bsx_program_play: snes.cpp takes
++// its .msu and tracks from it). True when that load was started.
+ static bool bsx_program_poll()
+ {
+ 	if (!prog) return false;
+@@ -290,9 +291,9 @@ static bool bsx_program_poll()
+ 	case BsxProgramGet::RUNNING:
+ 		if (!prog_shown || CheckTimer(prog_shown))
+ 		{
+-			uint64_t d = prog->done() >> 20, t = prog->total() >> 20;
++			uint64_t d = prog->head_done() >> 20, t = prog->need() >> 20;
+ 			std::string title = prog->title().substr(0, 28);
+-			if (prog->total()) snprintf(msg, sizeof(msg), "Getting %s\n%llu of %llu MB", title.c_str(), (unsigned long long)d, (unsigned long long)t);
++			if (prog->need()) snprintf(msg, sizeof(msg), "Getting %s\n%llu of %llu MB", title.c_str(), (unsigned long long)d, (unsigned long long)t);
+ 			else snprintf(msg, sizeof(msg), "Getting the program...");
+ 			Info(msg, 1500);
+ 			prog_shown = GetTimer(1000);
+@@ -302,11 +303,13 @@ static bool bsx_program_poll()
+ 		printf("BS-X: the program: %s\n", prog->message().c_str());
+ 		Info(prog->message().c_str(), 5000);
+ 		break;
++	case BsxProgramGet::READY:
+ 	case BsxProgramGet::DONE:
+ 	{
+ 		std::string path = prog->game_path();
+-		printf("BS-X: the program is here, loading %s\n", path.c_str());
+-		delete prog;
++		printf("BS-X: the program's start is here (%llu of %llu MB), loading %s\n", (unsigned long long)(prog->done() >> 20),
++		       (unsigned long long)(prog->total() >> 20), path.c_str());
++		bsx_program_play(prog);   // (it goes on: snes_msu_init finds it for this game)
+ 		prog = nullptr;
+ 		netplay_set_off();
+ 		// with its save, as a game picked in the OSD: a .bs gets the BIOS's
+@@ -321,8 +324,31 @@ static bool bsx_program_poll()
+ 	return false;
+ }
+ 
++bool snes_bsx_rtc(time_t now, struct tm *tm)
++{
++	long long skew;
++	int off;
++	unsigned serial;
++	if (!net || !net->clock(&skew, &off, &serial)) return false;
++	bsx_clock_tm(now, skew, off, tm);
++	return true;
++}
++
+ void snes_bsx_poll()
+ {
++	// the broadcast's clock known or moved: the core's RTC at once (else the
++	// next minute's)
++	{
++		static unsigned clock_seen;
++		long long skew;
++		int off;
++		unsigned serial;
++		if (net && net->clock(&skew, &off, &serial) && serial != clock_seen)
++		{
++			clock_seen = serial;
++			user_io_rtc_reset();
++		}
++	}
+ 	if (bsx_program_poll()) return;   // (its game is loading: the BS-X state is gone)
+ 	// the town's music off while the radio plays (asked within 2 s, sound coming:
+ // a station off the air gives the town its music back)
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index b1e53b6..b0cf14a 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -72,7 +72,8 @@ const unsigned BsxNet::LIVE_MS, BsxNet::LIVE_IDLE_MS;
+ 
+ BsxNet::BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms, const std::string &name)
+ 	: host(host), path_key("/bsx?key=" + http_url_enc(key.empty() ? "-" : key)),
+-	  path_ch("/bsx/ch?key=" + http_url_enc(key.empty() ? "-" : key)), name(name), key(key.empty() ? "-" : key), port(port), interval_ms(interval_ms)
++	  path_ch("/bsx/ch?key=" + http_url_enc(key.empty() ? "-" : key)),
++	  path_clock("/bsx/clock?key=" + http_url_enc(key.empty() ? "-" : key)), name(name), key(key.empty() ? "-" : key), port(port), interval_ms(interval_ms)
+ {
+ 	thr = std::thread([this] { run(); });
+ }
+@@ -232,6 +233,59 @@ int BsxNet::get(const std::string &path, std::string *body)
+ 	return http_request(host, port, "GET", path, "", nullptr, body, BODY_MAX, [this] { return stopping(); });
+ }
+ 
++const unsigned BsxNet::CLOCK_MS;
++
++bool bsx_clock_parse(const std::string &body, long long *ms, int *utc_off)
++{
++	char tag[8] = {};
++	long long t = 0;
++	int off = 0;
++	if (body.size() > 200 || sscanf(body.c_str(), "%7[^\t]\t%lld\t%d", tag, &t, &off) != 3 || strcmp(tag, "NPCK1") != 0) return false;
++	if (t < 1577836800000LL || t > 32503680000000LL || off < -15 * 3600 || off > 15 * 3600) return false;
++	*ms = t;
++	*utc_off = off;
++	return true;
++}
++
++void bsx_clock_tm(time_t now, long long skew_ms, int utc_off, struct tm *tm)
++{
++	long long s = (long long)now + (skew_ms >= 0 ? (skew_ms + 500) / 1000 : -((-skew_ms + 500) / 1000)) + utc_off;
++	time_t t = (time_t)s;
++	gmtime_r(&t, tm);
++}
++
++// ask_clock: /bsx/clock, the skew from half the request's time
++void BsxNet::ask_clock()
++{
++	auto wall = [] { return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); };
++	std::string body;
++	long long t0 = wall();
++	int code = get(path_clock, &body);
++	long long t1 = wall(), ms = 0;
++	int off = 0;
++	if (code != 200 || !bsx_clock_parse(body, &ms, &off)) return;
++	long long skew = ms - (t0 + t1) / 2;
++	std::lock_guard<std::mutex> g(mtx);
++	if (!clock_known || off != clock_off || llabs(skew - clock_skew) > 1000)
++	{
++		clock_serial++;
++		printf("BS-X: the broadcast's clock: %+lld ms from this one, UTC%+d min\n", skew, off / 60);
++	}
++	clock_known = true;
++	clock_skew = skew;
++	clock_off = off;
++}
++
++bool BsxNet::clock(long long *skew_ms, int *utc_off, unsigned *serial)
++{
++	std::lock_guard<std::mutex> g(mtx);
++	if (!clock_known) return false;
++	*skew_ms = clock_skew;
++	*utc_off = clock_off;
++	*serial = clock_serial;
++	return true;
++}
++
+ void BsxNet::run()
+ {
+ 	// the member card's ticket before the first request: after a core load the
+@@ -245,6 +299,7 @@ void BsxNet::run()
+ 	}
+ 	int last = 0;   // the last outcome logged: 200/304 ok, else the failure
+ 	auto next_poll = std::chrono::steady_clock::now();
++	auto next_clock = next_poll;
+ 	auto next_live = next_poll;
+ 	while (!stopping())
+ 	{
+@@ -316,6 +371,14 @@ void BsxNet::run()
+ 			continue;
+ 		}
+ 		next_poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(interval_ms);
++		// the broadcast's clock: at the start, then every CLOCK_MS (again soon
++		// while the server has not given it)
++		if (std::chrono::steady_clock::now() >= next_clock)
++		{
++			ask_clock();
++			std::lock_guard<std::mutex> g(mtx);
++			next_clock = std::chrono::steady_clock::now() + std::chrono::milliseconds(clock_known ? CLOCK_MS : interval_ms);
++		}
+ 		uint32_t have = version();
+ 		std::string body;
+ 		// with the player's name: the town's {online} (ROADMAP 6G G3)
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index dfba7f1..8594a84 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -15,6 +15,7 @@
+ #include <deque>
+ #include <map>
+ #include <mutex>
++#include <ctime>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -44,6 +45,11 @@ public:
+ 	~BsxNet();                       // stops and joins the thread
+ 
+ 	uint32_t version();              // 0 until the first broadcast has arrived
++	// the broadcast's clock (/bsx/clock, SPEC 16.5): the server's time less
++	// this one's (ms, half the request's time added) and its zone's offset
++	// from UTC (s); serial changes when either moves (false: not known yet)
++	bool clock(long long *skew_ms, int *utc_off, unsigned *serial);
++	static const unsigned CLOCK_MS = 10 * 60 * 1000;   // asked again after this
+ 	bool file(uint16_t lci, int n, std::vector<uint8_t> &out);
+ 	unsigned answers();              // 200 and 304 answers so far (tests)
+ 
+@@ -78,7 +84,7 @@ public:
+ 	unsigned live_fetched();         // live fetches so far (tests)
+ 
+ private:
+-	std::string host, path_key, path_ch, name;
++	std::string host, path_key, path_ch, path_clock, name;
+ 	std::string key;                 // the players' key (the member card's login)
+ 	uint16_t port;
+ 	std::string who();               // "&name=...", with the member's ticket when there is one
+@@ -88,6 +94,11 @@ private:
+ 	bool quit = false;
+ 	uint32_t ver = 0;
+ 	unsigned n_answers = 0;
++	bool clock_known = false;
++	long long clock_skew = 0;
++	int clock_off = 0;
++	unsigned clock_serial = 0;
++	void ask_clock();
+ 	BsxFiles files;
+ 	std::map<uint16_t, std::vector<uint8_t>> chans;
+ 	std::deque<uint16_t> chan_order, wanted;
+@@ -104,4 +115,11 @@ private:
+ 	bool stopping();
+ };
+ 
++// bsx_clock_parse: /bsx/clock's answer ("NPCK1", unix ms, offset s, zone):
++// false when it is not one (or a time before 2020, an offset past 15 hours).
++bool bsx_clock_parse(const std::string &body, long long *ms, int *utc_off);
++// bsx_clock_tm: the broadcast's time as the RTC takes it: now (this MiSTer's
++// clock) moved by skew_ms, in the zone utc_off seconds from UTC.
++void bsx_clock_tm(time_t now, long long skew_ms, int utc_off, struct tm *tm);
++
+ #endif
+diff --git a/support/snes/bsx_program.cpp b/support/snes/bsx_program.cpp
+index 57f9946..9f05e78 100644
+--- a/support/snes/bsx_program.cpp
++++ b/support/snes/bsx_program.cpp
+@@ -1,7 +1,10 @@
+ // The broadcast list's programs (SPEC.md 16.8): see bsx_program.h.
+ #include "bsx_program.h"
+ #include "../netplay/http_req.h"
++#include <algorithm>
+ #include <cctype>
++#include <chrono>
++#include <fcntl.h>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -135,6 +138,17 @@ static void write_tags(const std::string &dir, const std::map<std::string, std::
+ 	rename(tmp.c_str(), (dir + TAGS).c_str());
+ }
+ 
++uint64_t BsxProgramGet::test_rate = 0;
++const uint64_t BsxProgramGet::HEAD;
++const size_t BsxProgramGet::WRITE;
++const uint64_t BsxProgramGet::AHEAD;
++const uint64_t BsxProgramGet::AHEAD_LOW;
++
++static uint64_t mono_ms()
++{
++	return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
+ BsxProgramGet::BsxProgramGet(const std::string &host, uint16_t port, const std::string &key, const std::string &id,
+                              const std::string &games)
+ 	: host_(host), key_(key), id_(id), games_(games), port_(port)
+@@ -146,6 +160,7 @@ BsxProgramGet::~BsxProgramGet()
+ {
+ 	stop_ = true;
+ 	if (thread_.joinable()) thread_.join();
++	for (auto &r : readers_) if (r.second >= 0) close(r.second);
+ }
+ 
+ std::string BsxProgramGet::message() { std::lock_guard<std::mutex> g(mu_); return message_; }
+@@ -161,6 +176,205 @@ void BsxProgramGet::fail(const std::string &why)
+ 	state_ = FAILED;
+ }
+ 
++std::string BsxProgramGet::path_of(size_t i, bool part)
++{
++	return dir_ + "/" + files_[i].name + (part ? ".part" : "");
++}
++
++void BsxProgramGet::write_tags()
++{
++	::write_tags(dir_, tags_);
++}
++
++uint64_t BsxProgramGet::head_done()
++{
++	if (!known_) return 0;
++	uint64_t n = avail_[0];
++	if (msu_ >= 0) n += std::min<uint64_t>(avail_[msu_], HEAD);
++	return n;
++}
++
++uint64_t BsxProgramGet::ddr_offset(uint32_t phys, uint64_t off)
++{
++	// the core skips 0x22000000-0x227FFFFF (msu_data_store.sv; user_io_file_tx)
++	return off + ((phys < 0x22000000u && (uint64_t)phys + off >= 0x22000000u) ? 0x800000u : 0);
++}
++
++// d (n bytes at off of the .msu) into DDR3, split at the gap
++void BsxProgramGet::ddr_copy(uint64_t off, const char *d, size_t n)
++{
++	while (n)
++	{
++		size_t seg = n;
++		uint64_t at = (uint64_t)ddr_phys_ + off;
++		if (at < 0x22000000u && at + seg > 0x22000000u) seg = (size_t)(0x22000000u - at);
++		if (d) memcpy(ddr_ + ddr_offset(ddr_phys_, off), d, seg);
++		else memset(ddr_ + ddr_offset(ddr_phys_, off), 0, seg);
++		off += seg;
++		if (d) d += seg;
++		n -= seg;
++	}
++}
++
++// a track that plays needs more before anything else is fetched (not when i
++// is that track)
++bool BsxProgramGet::yield(size_t i)
++{
++	int t = want_;
++	return t >= 0 && (size_t)t != i && !complete_[t] && avail_[t] < want_pos_ + AHEAD_LOW;
++}
++
++// the .msu in DDR3 as far as it is on the card, then zeros to its end (a new
++// place starts over); returns when done, stopped or a track needs the line
++void BsxProgramGet::ddr_service()
++{
++	if (msu_ < 0) return;
++	const uint64_t size = files_[msu_].size;
++	int fd = -1;
++	std::vector<char> b;
++	for (;;)
++	{
++		if (stop_ || yield((size_t)msu_)) break;
++		std::lock_guard<std::mutex> g(ddr_mu_);
++		if (!ddr_) break;
++		if (ddr_new_)
++		{
++			ddr_new_ = false;
++			ddr_filled_ = 0;
++			zeroed_ = 0;
++		}
++		uint64_t from = ddr_filled_, have = complete_[msu_] ? size : (uint64_t)avail_[msu_];
++		if (from < have)
++		{
++			// from the card
++			if (fd < 0) fd = open(path_of(msu_, false).c_str(), O_RDONLY);
++			if (fd < 0) fd = open(path_of(msu_, true).c_str(), O_RDONLY);
++			if (fd < 0) break;
++			size_t n = (size_t)std::min<uint64_t>(have - from, 4u << 20);
++			b.resize(n);
++			ssize_t r = pread(fd, b.data(), n, (off_t)from);
++			if (r <= 0) break;
++			ddr_copy(from, b.data(), (size_t)r);
++			ddr_filled_ = from + (uint64_t)r;
++			continue;
++		}
++		// zeros past it (never over what is there)
++		uint64_t z = std::max<uint64_t>(zeroed_, ddr_filled_);
++		if (z >= size) break;
++		size_t n = (size_t)std::min<uint64_t>(size - z, 4u << 20);
++		ddr_copy(z, nullptr, n);
++		zeroed_ = z + n;
++	}
++	if (fd >= 0) close(fd);
++}
++
++// the whole file in place: renamed, its tag kept
++bool BsxProgramGet::finish(size_t i)
++{
++	if (rename(path_of(i, true).c_str(), path_of(i, false).c_str()) != 0) return false;
++	tags_.erase(files_[i].name + ".part");
++	tags_[files_[i].name] = files_[i].tag;
++	write_tags();
++	complete_[i] = true;
++	return true;
++}
++
++// file i fetched on from what is on the card, up to to (at least), or until
++// another needs the line; false when it stopped (stop_) or failed (head: the
++// program FAILED, else a message in the log)
++bool BsxProgramGet::fetch(size_t i, uint64_t to, bool head)
++{
++	const BsxProgramFile &f = files_[i];
++	std::string part = path_of(i, true);
++	uint64_t from = avail_[i];
++	auto bad_end = [&](const std::string &why) {
++		if (head) fail(why);
++		else printf("BS-X program: %s: %s\n", f.name.c_str(), why.c_str());
++		return false;
++	};
++	if (from < f.size || f.size == 0)
++	{
++		if (!tags_.count(f.name + ".part"))
++		{
++			tags_[f.name + ".part"] = f.tag;
++			write_tags();
++		}
++		FILE *o = fopen(part.c_str(), from ? "ab" : "wb");
++		if (!o) return bad_end("Cannot write " + f.name + "\non the SD card.");
++		std::vector<char> wb;
++		wb.reserve(WRITE);
++		uint64_t got = from;
++		bool first = true, bad = false, moved = false;
++		auto flush = [&]() {
++			if (wb.empty()) return true;
++			if (fwrite(wb.data(), 1, wb.size(), o) != wb.size() || fflush(o) != 0) return false;
++			avail_[i] += wb.size();
++			flushes_++;
++			wb.clear();
++			return true;
++		};
++		const uint64_t t0 = mono_ms();
++		uint64_t recv = 0;
++		std::string q = "key=" + http_url_enc(key_) + "&id=" + http_url_enc(id_);
++		std::string hd, extra = from ? "Range: bytes=" + std::to_string((unsigned long long)from) + "-\r\n" : "";
++		int c = http_stream(host_, port_, "/bsx/program/file?" + q + "&name=" + http_url_enc(f.name),
++			[&](const char *d, size_t n) {
++				if (first)
++				{
++					first = false;
++					int sc = 0;
++					if (from && sscanf(hd.c_str(), "HTTP/1.%*d %d", &sc) == 1 && sc == 200)
++					{
++						// the server sent it whole: start the file over
++						fclose(o);
++						o = fopen(part.c_str(), "wb");
++						if (!o) { bad = true; return false; }
++						done_ -= got;
++						avail_[i] = 0;
++						got = from = 0;
++						if ((int)i == msu_) { std::lock_guard<std::mutex> g(ddr_mu_); if (ddr_filled_ > 0) ddr_filled_ = 0; }
++					}
++					else if (from) resumed_++;
++				}
++				if (got + n > f.size) { bad = true; return false; }
++				if ((int)i == msu_)
++				{
++					// straight into DDR3 when it is up to here
++					std::lock_guard<std::mutex> g(ddr_mu_);
++					if (ddr_ && !ddr_new_ && ddr_filled_ == got)
++					{
++						ddr_copy(got, d, n);
++						ddr_filled_ = got + n;
++					}
++					else if (ddr_ && ddr_filled_ < got) moved = true;   // (behind: from the card first)
++				}
++				wb.insert(wb.end(), d, d + n);
++				got += n;
++				done_ += n;
++				if (wb.size() >= WRITE && !flush()) { bad = true; return false; }
++				if (test_rate)
++				{
++					recv += n;
++					uint64_t due = t0 + recv * 1000 / test_rate;
++					while (!stop_ && mono_ms() < due) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++				}
++				if (stop_ || got >= to || moved) return false;
++				if (yield(i)) { moved = true; return false; }
++				return true;
++			}, [this] { return stop_.load(); }, &hd, extra);
++		bool flushed = o && flush();
++		if (o) fclose(o);
++		if (stop_) return false;
++		if (bad || !flushed) return bad_end("Cannot write " + f.name.substr(0, 40) + "\non the SD card.");
++		if ((c != 200 && c != 206) || (got < to && got < f.size && !moved))
++			return bad_end("Getting " + f.name.substr(0, 40) + "\nstopped: pick it again\nto go on.");
++		if (got < f.size) return true;          // as far as it was wanted now
++		fetched_++;
++	}
++	if (!finish(i)) return bad_end("Cannot write " + f.name + "\non the SD card.");
++	return true;
++}
++
+ void BsxProgramGet::run()
+ {
+ 	auto stop = [this] { return stop_.load(); };
+@@ -186,75 +400,192 @@ void BsxProgramGet::run()
+ 	mkdir(dir.c_str(), 0755);
+ 	struct stat st;
+ 	if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail("Cannot make the folder\nfor it on the SD card.");
++
++	// what is on the card already, the .msu and the tracks by number
++	files_ = m.files;
++	dir_ = dir;
++	tags_ = read_tags(dir_);
++	avail_.reset(new std::atomic<uint64_t>[files_.size()]);
++	complete_.reset(new std::atomic<bool>[files_.size()]);
++	std::string base = files_[0].name.substr(0, files_[0].name.rfind('.'));
++	uint64_t total = 0, kept = 0, have;
++	for (size_t i = 0; i < files_.size(); i++)
++	{
++		const BsxProgramFile &f = files_[i];
++		total += f.size;
++		bool whole = tags_[f.name] == f.tag && file_size(path_of(i, false), &have) && have == f.size;
++		complete_[i] = whole;
++		avail_[i] = 0;
++		if (whole) avail_[i] = f.size;
++		else
++		{
++			tags_.erase(f.name);
++			if (tags_[f.name + ".part"] == f.tag && file_size(path_of(i, true), &have) && have <= f.size) avail_[i] = have;
++			else tags_.erase(f.name + ".part");
++		}
++		kept += avail_[i];
++		std::string e = ext_of(f.name);
++		if (e == ".msu" && i > 0 && f.name == base + ".msu") msu_ = (int)i;
++		if (e == ".pcm" && f.name.size() > base.size() + 5 && f.name.compare(0, base.size() + 1, base + "-") == 0)
++		{
++			std::string num = f.name.substr(base.size() + 1, f.name.size() - base.size() - 5);
++			bool digits = !num.empty() && num.size() <= 5;
++			for (char ch : num) digits = digits && ch >= '0' && ch <= '9';
++			if (digits) tracks_[atoi(num.c_str())] = (int)i;
++		}
++	}
++	write_tags();
++	total_ = total;
++	done_ = kept;
++	need_ = files_[0].size + (msu_ >= 0 ? std::min<uint64_t>(files_[msu_].size, HEAD) : 0);
+ 	{
+ 		std::lock_guard<std::mutex> g(mu_);
+ 		title_ = m.title;
++		game_ = path_of(0, false);
+ 	}
+-	std::map<std::string, std::string> tags = read_tags(dir);
+-	uint64_t total = 0, have;
+-	std::vector<bool> keep(m.files.size());
+-	for (size_t i = 0; i < m.files.size(); i++)
++	known_ = true;
++
++	// the start: the game file, and the .msu's first part
++	if (!complete_[0] && !fetch(0, files_[0].size, true)) return;
++	if (msu_ >= 0 && !complete_[msu_])
+ 	{
+-		const BsxProgramFile &f = m.files[i];
+-		total += f.size;
+-		keep[i] = tags[f.name] == f.tag && file_size(dir + "/" + f.name, &have) && have == f.size;
+-		if (keep[i]) done_ += f.size;
++		uint64_t head = std::min<uint64_t>(files_[msu_].size, HEAD);
++		do if (!fetch((size_t)msu_, head, true)) return;   // (an empty one: made here)
++		while (!complete_[msu_] && avail_[msu_] < head);
+ 	}
+-	total_ = total;
+-	for (size_t i = 0; i < m.files.size(); i++)
++	state_ = READY;
++
++	// the rest while it plays: a track asked for, the .msu, that track, the others
++	unsigned fails = 0;
++	for (;;)
+ 	{
+-		if (keep[i]) continue;
+-		const BsxProgramFile &f = m.files[i];
+-		std::string path = dir + "/" + f.name, part = path + ".part";
+-		uint64_t from = 0;
+-		if (tags[f.name + ".part"] == f.tag && file_size(part, &have) && have <= f.size) from = have;
+-		tags.erase(f.name);
+-		tags[f.name + ".part"] = f.tag;
+-		write_tags(dir, tags);
+-		uint64_t got = from;
+-		done_ += from;
+-		if (from < f.size || f.size == 0)
++		if (stop_) return;
++		ddr_service();
++		if (stop_) return;
++		int t = want_;
++		bool ok = true, any = true;
++		if (t >= 0 && !complete_[t] && avail_[t] < want_pos_ + AHEAD) ok = fetch((size_t)t, want_pos_ + AHEAD, false);
++		else if (msu_ >= 0 && !complete_[msu_]) ok = fetch((size_t)msu_, files_[msu_].size, false);
++		else if (t >= 0 && !complete_[t]) ok = fetch((size_t)t, files_[t].size, false);
++		else
+ 		{
+-			FILE *o = fopen(part.c_str(), from ? "ab" : "wb");
+-			if (!o) return fail("Cannot write " + f.name + "\non the SD card.");
+-			bool first = true, bad = false;
+-			std::string head, extra = from ? "Range: bytes=" + std::to_string((unsigned long long)from) + "-\r\n" : "";
+-			int c = http_stream(host_, port_, "/bsx/program/file?" + q + "&name=" + http_url_enc(f.name),
+-				[&](const char *d, size_t n) {
+-					if (first)
+-					{
+-						first = false;
+-						int sc = 0;
+-						if (from && sscanf(head.c_str(), "HTTP/1.%*d %d", &sc) == 1 && sc == 200)
+-						{
+-							// the server sent it whole: start the file over
+-							fclose(o);
+-							o = fopen(part.c_str(), "wb");
+-							if (!o) { bad = true; return false; }
+-							done_ -= got;
+-							got = 0;
+-						}
+-					}
+-					if (got + n > f.size || fwrite(d, 1, n, o) != n) { bad = true; return false; }
+-					got += n;
+-					done_ += n;
+-					return !stop_.load();
+-				}, stop, &head, extra);
+-			if (o) fclose(o);
+-			if (stop_) return fail("Stopped.");
+-			if (bad || (c != 200 && c != 206) || got != f.size)
+-				return fail("Getting " + f.name.substr(0, 40) + "\nstopped: pick it again\nto go on.");
+-			fetched_++;
+-			if (from) resumed_++;
++			any = false;
++			for (size_t i = 0; i < files_.size(); i++)
++				if (!complete_[i]) { any = true; ok = fetch(i, files_[i].size, false); break; }
+ 		}
+-		if (rename(part.c_str(), path.c_str()) != 0) return fail("Cannot write " + f.name + "\non the SD card.");
+-		tags.erase(f.name + ".part");
+-		tags[f.name] = f.tag;
+-		write_tags(dir, tags);
++		if (stop_) return;
++		if (!ok)
++		{
++			// the server or the card: again in a while
++			for (unsigned k = 0; k < std::min(30u, 2u << std::min(fails, 4u)) * 10 && !stop_; k++)
++				std::this_thread::sleep_for(std::chrono::milliseconds(100));
++			fails++;
++			continue;
++		}
++		fails = 0;
++		if (any) continue;
++		state_ = DONE;
++		// all on the card: the thread ends once DDR3 has the .msu too (its
++		// game gives the place when it loads)
++		if (msu_ < 0 || files_[msu_].size == 0) return;
++		{
++			std::lock_guard<std::mutex> g(ddr_mu_);
++			if (ddr_ && !ddr_new_ && ddr_filled_ >= files_[msu_].size) return;
++		}
++		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+ 	}
++}
++
++bool BsxProgramGet::has_msu()
++{
++	return known_ && msu_ >= 0;
++}
++
++uint64_t BsxProgramGet::msu_size()
++{
++	return has_msu() ? files_[msu_].size : 0;
++}
++
++void BsxProgramGet::attach_ddr(uint8_t *mem, uint32_t phys)
++{
++	std::lock_guard<std::mutex> g(ddr_mu_);
++	ddr_ = mem;
++	ddr_phys_ = phys;
++	ddr_new_ = true;
++}
++
++bool BsxProgramGet::track(int n, uint64_t *size)
++{
++	if (!known_) return false;
++	auto it = tracks_.find(n);
++	if (it == tracks_.end()) return false;
++	if (size) *size = files_[it->second].size;
++	return true;
++}
++
++void BsxProgramGet::track_want(int n)
++{
++	if (!known_) return;
++	auto it = tracks_.find(n);
++	if (it == tracks_.end()) return;
++	want_pos_ = 0;
++	want_ = it->second;
++}
++
++bool BsxProgramGet::track_ready(int n)
++{
++	if (!known_) return false;
++	auto it = tracks_.find(n);
++	if (it == tracks_.end()) return false;
++	int i = it->second;
++	return complete_[i] || avail_[i] >= std::min<uint64_t>(files_[i].size, WRITE);
++}
++
++size_t BsxProgramGet::track_read(int n, uint64_t off, uint8_t *buf, size_t len)
++{
++	if (!known_) return 0;
++	auto it = tracks_.find(n);
++	if (it == tracks_.end()) return 0;
++	int i = it->second;
++	const uint64_t size = files_[i].size;
++	if (want_ == i) want_pos_ = off;
++	if (off >= size)
+ 	{
+-		std::lock_guard<std::mutex> g(mu_);
+-		game_ = dir + "/" + m.files[0].name;
++		memset(buf, 0, len);
++		return len;
+ 	}
+-	state_ = DONE;
++	uint64_t end = std::min<uint64_t>(off + len, size);
++	bool whole = complete_[i];
++	if (!whole && avail_[i] < end) return 0;
++	int &fd = readers_.emplace(i, -1).first->second;
++	if (fd < 0) fd = open(path_of(i, !whole).c_str(), O_RDONLY);
++	if (fd < 0 && !whole) fd = open(path_of(i, false).c_str(), O_RDONLY);   // (renamed meanwhile)
++	if (fd < 0) return 0;
++	size_t want = (size_t)(end - off);
++	ssize_t r = pread(fd, buf, want, (off_t)off);
++	if (r != (ssize_t)want) return 0;
++	if (want < len) memset(buf + want, 0, len - want);
++	return len;
++}
++
++// the program whose game plays now; the one before lives on until the next
++// game's snes_msu_init lets go of it (bsx_program_playing)
++static BsxProgramGet *playing, *previous;
++
++void bsx_program_play(BsxProgramGet *p)
++{
++	if (p == playing) return;
++	if (previous != playing) delete previous;
++	previous = playing;
++	playing = p;
++}
++
++BsxProgramGet *bsx_program_playing(const char *game)
++{
++	if (previous != playing) delete previous;
++	previous = nullptr;
++	if (playing && game && playing->game_path() == game) return playing;
++	delete playing;
++	playing = nullptr;
++	return nullptr;
+ }
+diff --git a/support/snes/bsx_program.h b/support/snes/bsx_program.h
+index f63933d..99f2f91 100644
+--- a/support/snes/bsx_program.h
++++ b/support/snes/bsx_program.h
+@@ -1,17 +1,25 @@
+ // The broadcast list's programs (SPEC.md 16.8): a program picked in the BS-X
+ // town ("play SNES <id>" in the matchmaker's index) is fetched from the
+ // server into <the SNES games folder>/Programs/<title>/ on a thread of its
+-// own, then the main thread loads its game: the core finds the .msu and the
+-// tracks next to it, and a .bs the BIOS in the games folder.
++// own. Its game starts as soon as the game file and the start of its .msu are
++// there (READY); the rest comes while it plays: the .msu into the core's
++// MSU-1 data in DDR3 as it arrives (in its order: the game reads it forward),
++// a track the game asks for first and kept ahead of where it plays, then the
++// other tracks, so that next time it all is on the card.
+ //
+ // Each file is kept with the server's tag in .netplay-tags in the folder, so
+ // a program is fetched once and only a changed file again; a cut download
+-// goes on from where it stopped (<name>.part, HTTP Range). The thread touches
+-// only its socket, the folder and this object's state.
++// goes on from where it stopped (<name>.part, HTTP Range). Files are written
++// a megabyte at a time: the MiSTer mounts its cards with sync, where 8 KB
++// writes go at 0.45 MB/s and 1 MB ones at 5 (research/msu-stromning-och-
++// klockan.md). The thread touches only its sockets, the folder, the DDR3 it
++// is given and this object's state; the main thread asks for tracks.
+ #ifndef BSX_PROGRAM_H
+ #define BSX_PROGRAM_H
+ #include <atomic>
+ #include <cstdint>
++#include <map>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+@@ -34,7 +42,17 @@ std::string bsx_program_folder(const std::string &title);
+ 
+ class BsxProgramGet {
+ public:
+-	enum State { RUNNING, DONE, FAILED };
++	// RUNNING: getting what its game needs first; READY: load the game now,
++	// the rest comes while it plays; DONE: all of it here (DDR3 may still be
++	// filling); FAILED: message() says why (only before READY: after it the
++	// thread tries again, the game playing on with what it has).
++	enum State { RUNNING, READY, DONE, FAILED };
++	static const uint64_t HEAD = 16u << 20;     // the .msu's start fetched before its game starts
++	static const size_t WRITE = 1u << 20;       // written to the card at a time
++	static const uint64_t AHEAD = 8u << 20;     // a playing track fetched this far past where it plays,
++	static const uint64_t AHEAD_LOW = 4u << 20; // and fetched first again when less is left
++	static uint64_t test_rate;                  // tests: bytes per second at most (0: as fast as it comes)
++
+ 	// games: the SNES games folder (its full path); id: the program's id.
+ 	BsxProgramGet(const std::string &host, uint16_t port, const std::string &key, const std::string &id,
+ 	              const std::string &games);
+@@ -42,23 +60,81 @@ public:
+ 	State state() const { return state_; }
+ 	std::string message();           // why it FAILED
+ 	std::string title();             // from the manifest ("" before it)
+-	std::string game_path();         // the game file's full path, when DONE
++	std::string game_path();         // the game file's full path, from READY
+ 	uint64_t done() const { return done_; }    // bytes in place (kept ones count)
+ 	uint64_t total() const { return total_; }  // all the program's bytes
++	uint64_t need() const { return need_; }    // bytes its start waits for
++	uint64_t head_done();                      // of them, in place
+ 	unsigned fetched() const { return fetched_; }  // files fetched from the server (tests)
+ 	unsigned resumed() const { return resumed_; }  // of them, fetched on from a .part (tests)
++	unsigned flushes() const { return flushes_; }  // writes to the card (tests)
++
++	// While its game plays (the main thread, from READY: snes.cpp).
++	bool has_msu();                  // a .msu (an empty one too: the MSU-1 on)
++	uint64_t msu_size();             // its size (0: none or empty)
++	// the MSU-1 data's place in DDR3: mem mapped from phys, with the core's
++	// 8 MB gap at 0x22000000 (as user_io_file_tx loads it); filled from here
++	// on, what is not there yet zeros. A new place replaces the one before
++	// (that one is not written again once this returns).
++	void attach_ddr(uint8_t *mem, uint32_t phys);
++	uint64_t ddr_filled() const { return ddr_filled_; }   // bytes of the .msu in DDR3
++	bool track(int n, uint64_t *size);       // the program's track n (false: it has none)
++	void track_want(int n);                  // the core asked for it: it is fetched first
++	bool track_ready(int n);                 // enough of it there to start (or all)
++	// len bytes of track n from off: len when they are there (zeros past its
++	// end), 0 when not yet
++	size_t track_read(int n, uint64_t off, uint8_t *buf, size_t len);
++
++	// where byte off of the .msu is in a mapping made from phys
++	static uint64_t ddr_offset(uint32_t phys, uint64_t off);
++
+ private:
+ 	void run();
+ 	void fail(const std::string &why);
++	bool fetch(size_t i, uint64_t to, bool head);
++	bool finish(size_t i);
++	bool yield(size_t i);
++	void ddr_copy(uint64_t off, const char *d, size_t n);   // (with ddr_mu_ held)
++	void ddr_service();
++	void write_tags();
++	std::string path_of(size_t i, bool part);
++
+ 	std::string host_, key_, id_, games_;
+ 	uint16_t port_;
+ 	std::atomic<State> state_{RUNNING};
+ 	std::atomic<bool> stop_{false};
+-	std::atomic<uint64_t> done_{0}, total_{0};
+-	std::atomic<unsigned> fetched_{0}, resumed_{0};
++	std::atomic<uint64_t> done_{0}, total_{0}, need_{0};
++	std::atomic<unsigned> fetched_{0}, resumed_{0}, flushes_{0};
+ 	std::mutex mu_;
+ 	std::string message_, title_, game_;
+ 	std::thread thread_;
++
++	// the files: set before READY, then only their atomics change
++	std::vector<BsxProgramFile> files_;
++	std::string dir_;
++	std::unique_ptr<std::atomic<uint64_t>[]> avail_;   // bytes of each on the card
++	std::unique_ptr<std::atomic<bool>[]> complete_;    // each whole (renamed)
++	std::atomic<bool> known_{false};                   // files_ and the rest set
++	int msu_ = -1;                                     // the .msu's index
++	std::map<int, int> tracks_;                        // track number to index
++	std::map<std::string, std::string> tags_;          // (the thread's)
++	std::atomic<int> want_{-1};                        // the track asked for (its index)
++	std::atomic<uint64_t> want_pos_{0};                // where it plays
++
++	std::mutex ddr_mu_;                                // held while DDR3 is written
++	uint8_t *ddr_ = nullptr;                           // (ddr_mu_)
++	uint32_t ddr_phys_ = 0;                            // (ddr_mu_)
++	bool ddr_new_ = false;                             // (ddr_mu_) a new place: filled from 0
++	std::atomic<uint64_t> ddr_filled_{0};
++	uint64_t zeroed_ = 0;                              // (the thread's) zeros written up to
++
++	std::map<int, int> readers_;                       // (the main thread's) open tracks
+ };
+ 
++// The program whose game plays now (one at a time; the main thread).
++void bsx_program_play(BsxProgramGet *p);              // takes it (the one before is stopped at the
++                                                      // next bsx_program_playing)
++BsxProgramGet *bsx_program_playing(const char *game); // that game's program (nullptr: none, and
++                                                      // a program of another game is stopped)
++
+ #endif
+diff --git a/support/snes/snes.cpp b/support/snes/snes.cpp
+index df37087..d73b460 100644
+--- a/support/snes/snes.cpp
++++ b/support/snes/snes.cpp
+@@ -5,12 +5,15 @@
+ #include <inttypes.h>
+ #include <limits.h>
+ #include <glob.h>
++#include <algorithm>
+ 
+ #include "../../file_io.h"
+ #include "../../user_io.h"
+ #include "../../spi.h"
++#include "../../shmem.h"
+ #include "snes.h"
+ #include "bsx_radio.h"
++#include "bsx_program.h"
+ 
+ static uint8_t hdr[512];
+ 
+@@ -481,6 +484,19 @@ static char has_cd = 0;
+ static fileTYPE f_audio = {};
+ static bool radio_track;        // the track playing is the server's radio (bsx_radio.cpp)
+ 
++// A program of the broadcast list (bsx_program.cpp, SPEC 16.8): its .msu and
++// tracks come while its game plays. The .msu goes into DDR3 as it arrives
++// (what is not there yet reads as zeros), a track is mounted once its start
++// is there, and a sector not there yet is asked for again at the next poll
++// (the core waits for it).
++#define MSU_DDR 0x20600000u
++static BsxProgramGet *prog;
++static uint8_t *prog_map;       // the .msu's place in DDR3, mapped for the program
++static uint32_t prog_map_size;
++static int prog_track = -1;     // the track mounted from it
++static int prog_mount = -1;     // a track asked for, mounted when its start is there
++static uint64_t prog_pos;       // where it plays (bytes)
++
+ static void msu_send_command(uint64_t cmd)
+ {
+ 	spi_uio_cmd_cont(UIO_CD_SET);
+@@ -515,18 +531,45 @@ void snes_msu_init(const char* name)
+ 	strncpy(snes_romFileName, name, strlen(name) - extSize);
+ 	printf("MSU: Rom named '%s' initialised\n", name);
+ 
++	// a program of the broadcast list's game: its MSU-1 from the program (a
++	// program of another game is stopped, and its place unmapped after it)
++	prog = bsx_program_playing(name);
++	prog_track = prog_mount = -1;
++	uint8_t *old_map = prog_map;
++	uint32_t old_size = prog_map_size;
++	prog_map = nullptr;
++	prog_map_size = 0;
++
+ 	snprintf(SelectedPath, sizeof(SelectedPath), "%s.msu", snes_romFileName);
+-	has_cd = FileOpen(&f, SelectedPath) ? 1 : 0;
+-	uint32_t size = f.size;
+-	FileClose(&f);
++	uint32_t size;
++	if (prog)
++	{
++		has_cd = prog->has_msu() ? 1 : 0;
++		size = (uint32_t)std::min<uint64_t>(prog->msu_size(), 0xFFFFFFFFu);
++	}
++	else
++	{
++		has_cd = FileOpen(&f, SelectedPath) ? 1 : 0;
++		size = f.size;
++		FileClose(&f);
++	}
+ 
+-	printf("MSU: enable cd: %d\n", has_cd);
++	printf("MSU: enable cd: %d%s\n", has_cd, prog ? " (a program: its files come while it plays)" : "");
+ 
+ 	if (size && size < 0x1F200000)
+ 	{
+-		msu_send_command((0x20600000ULL << 16) | MSU_DATA_BASE);
+-		user_io_file_tx(SelectedPath, 3, 0, 0, 0, 0x20600000);
++		msu_send_command(((uint64_t)MSU_DDR << 16) | MSU_DATA_BASE);
++		if (prog)
++		{
++			// (the core's 8 MB gap at 0x22000000, as user_io_file_tx maps it)
++			prog_map_size = size + 0x800000;
++			prog_map = (uint8_t *)shmem_map(fpga_mem(MSU_DDR), prog_map_size);
++			if (prog_map) prog->attach_ddr(prog_map, MSU_DDR);
++			else prog_map_size = 0;
++		}
++		else user_io_file_tx(SelectedPath, 3, 0, 0, 0, MSU_DDR);
+ 	}
++	if (old_map) shmem_unmap(old_map, old_size);   // (its program is stopped or has the new place)
+ 
+ 	// Satellaview broadcast (bsx.cpp): on for BS-X games with SatData, off for everything else
+ 	snes_bsx_init(name);
+@@ -537,17 +580,38 @@ void snes_msu_init(const char* name)
+ 	msu_send_command(((has_cd ? 1ULL : 0ULL) << 15) | MSU_CD_SET);
+ }
+ 
++// send buf as the next audio sector
++static void msu_send_buf()
++{
++	user_io_set_index(2);
++	user_io_set_download(1);
++	user_io_file_tx_data(buf, sizeof(buf));
++	user_io_set_download(0);
++}
++
+ void snes_poll(void)
+ {
+ 	static uint8_t last_req = 255;
+ 	snes_bsx_poll();
+ 	if (!has_cd) return;
+ 
++	// a program's track asked for: mounted once its start is there
++	if (prog && prog_mount >= 0 && prog->track_ready(prog_mount))
++	{
++		uint64_t size = 0;
++		prog->track(prog_mount, &size);
++		printf("MSU: track %d mounted from the program (%llu bytes)\n", prog_mount, (unsigned long long)size);
++		prog_track = prog_mount;
++		prog_mount = -1;
++		prog_pos = 0;
++		msu_send_command(((uint64_t)(uint32_t)size << 16) | MSU_AUDIO_TRACK_MOUNTED);
++	}
++
+ 	// Detect incoming command via CD_GET (which we are repurposing for MSU1)
+ 	uint8_t req = spi_uio_cmd_cont(UIO_CD_GET);
+ 	if (req != last_req)
+ 	{
+-		last_req = req;
++		bool handled = true;            // (false: asked again at the next poll)
+ 
+ 		uint16_t command = spi_w(0);
+ 		uint32_t data = spi_w(0);
+@@ -573,6 +637,20 @@ void snes_poll(void)
+ 				msu_send_command(MSU_AUDIO_TRACK_MOUNTED);   // only the radio here: missing
+ 				break;
+ 			}
++			if (prog)
++			{
++				prog_track = -1;
++				prog_mount = -1;
++				if (!prog->track((int)data, nullptr))
++				{
++					printf("MSU: the program has no track %u\n", data);
++					msu_send_command(MSU_AUDIO_TRACK_MOUNTED);   // missing
++					break;
++				}
++				prog->track_want((int)data);
++				prog_mount = (int)data;   // (mounted above once its start is there)
++				break;
++			}
+ 			snprintf(SelectedPath, sizeof(SelectedPath), "%s-%d.pcm", snes_romFileName, data);
+ 			printf("MSU: New track selected: %s\n", SelectedPath);
+ 			FileOpen(&f_audio, SelectedPath);
+@@ -583,23 +661,30 @@ void snes_poll(void)
+ 		case 0x36:
+ 			if (radio_track) goto radio;           // the radio goes on (no looping back)
+ 			printf("MSU: Jump to offset: 0x%X\n", data * 1024);
+-			FileSeek(&f_audio, data * 1024, SEEK_SET);
++			if (prog) prog_pos = (uint64_t)data * 1024;
++			else FileSeek(&f_audio, data * 1024, SEEK_SET);
+ 			// fallthrough
+ 
+ 		case 0x34:
+ 			// Next sector requested
+ 			if (radio_track) goto radio;
++			if (prog)
++			{
++				if (prog_track < 0) memset(buf, 0, sizeof(buf));
++				else if (!prog->track_read(prog_track, prog_pos, buf, sizeof(buf))) { handled = false; break; }
++				prog_pos += sizeof(buf);
++				msu_send_buf();
++				break;
++			}
+ 			msu_send_data(&f_audio, 2);
+ 			break;
+ 
+ 		radio:
+ 			snes_bsx_radio_sector(buf);
+-			user_io_set_index(2);
+-			user_io_set_download(1);
+-			user_io_file_tx_data(buf, sizeof(buf));
+-			user_io_set_download(0);
++			msu_send_buf();
+ 			break;
+ 		}
++		if (handled) last_req = req;
+ 	}
+ 	else
+ 	{
+diff --git a/support/snes/snes.h b/support/snes/snes.h
+index 8f5e3fe..04ebc26 100644
+--- a/support/snes/snes.h
++++ b/support/snes/snes.h
+@@ -1,6 +1,8 @@
+ #ifndef SNES_H
+ #define SNES_H
+ 
++#include <time.h>
++
+ #define SNES_FILE_RAW		0
+ #define SNES_FILE_ROM		1
+ #define SNES_FILE_SPC		2
+@@ -13,6 +15,9 @@ void snes_poll(void);
+ // Satellaview broadcast from SatData (bsx.cpp)
+ void snes_bsx_init(const char *name);
+ void snes_bsx_poll();
++// the broadcast's clock for the core's RTC while a BS-X game runs with the
++// server (SPEC 16.5): false without it (the MiSTer's own local time then)
++bool snes_bsx_rtc(time_t now, struct tm *tm);
+ // The server's radio as MSU-1 tracks $F001-$F0FF (bsx.cpp, bsx_radio.cpp)
+ bool snes_bsx_radio_on();
+ bool snes_bsx_radio_tune(uint32_t track);   // false: not a radio track (the radio stops)
+diff --git a/user_io.cpp b/user_io.cpp
+index 0cc52cf..cfbe278 100644
+--- a/user_io.cpp
++++ b/user_io.cpp
+@@ -1150,7 +1150,8 @@ static void send_rtc(int type)
+ 
+ 	if (type & 1)
+ 	{
+-		struct tm tm = *localtime(&t);
++		struct tm tm;
++		if (!(is_snes() && snes_bsx_rtc(t, &tm))) tm = *localtime(&t);   // (BS-X: the server's clock, SPEC 16.5)
+ 
+ 		uint8_t rtc[8];
+ 		rtc[0] = (tm.tm_sec % 10) | ((tm.tm_sec / 10) << 4);
+-- 
+2.43.0
+

@@ -1,0 +1,56 @@
+From 818c0c642e76392748cc88e8591ffb9175a277d4 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 24 Nov 2026 22:32:48 +0100
+Subject: [PATCH 087/106] Netplay tests: wait for the server's ready line
+ before starting the host (a fixed half second lost the race now and then: the
+ host's first requests refused, its lobby empty past the harness's 10 s); no
+ REG with a member's ticket in clear
+---
+ support/netplay/test/run_udp_test.sh | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/support/netplay/test/run_udp_test.sh b/support/netplay/test/run_udp_test.sh
+index 0f6b48d..06c9f15 100755
+--- a/support/netplay/test/run_udp_test.sh
++++ b/support/netplay/test/run_udp_test.sh
+@@ -30,13 +30,13 @@ if [ -n "${NP_SERVER_BIN:-}" ]; then
+ 	"$NP_SERVER_BIN" -config "$tmp/srv/netplay-server.ini" > "$tmp/server.log" 2>&1 &
+ 	sp=$!
+ 	trap 'kill $sp 2>/dev/null' EXIT
+-	sleep 0.5
+ 	export NP_SERVER=127.0.0.1:47846 NP_KEY=testkey
+-	# a server from before member cards (2026-11-23) has no features line (its
+-	# last line at the start, "MiSTer netplay.ini:", comes after it)
+-	if [ -n "${NP_MEMBERS:-}" ]; then
+-		for i in $(seq 50); do grep -q "MiSTer netplay.ini:" "$tmp/server.log" && break; sleep 0.1; done
+-	fi
++	# the server is ready (UDP and TCP bound) once it says "MiSTer
++	# netplay.ini:", its last line at the start (older servers too); a fixed
++	# half second lost the race now and then: the host's first requests were
++	# refused and its lobby stayed empty past the harness's 10 s. A server
++	# from before member cards (2026-11-23) has no features line.
++	for i in $(seq 100); do grep -q "MiSTer netplay.ini:" "$tmp/server.log" && break; sleep 0.1; done
+ 	if [ -n "${NP_MEMBERS:-}" ] && ! grep -qE "features: netplay, (.*, )?members" "$tmp/server.log"; then
+ 		echo "SKIP udp (server members=$NP_MEMBERS): $NP_SERVER_BIN has no member cards"
+ 		exit 0
+@@ -112,7 +112,8 @@ if [ $ok -eq 1 ] && [ "${NP_SYSTEM:-}" = ao486 ]; then
+ 	fi
+ fi
+ # a server with TLS (SPEC.md 7, Encryption): each side met it over TLS (its
+-# fingerprint kept in netplay/servers.txt) and no REG carried the key in clear
++# fingerprint kept in netplay/servers.txt) and no REG carried the key or a
++# member's ticket in clear (H2c: t2, the ticket's MAC)
+ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ] && grep -q "TLS on port" "$tmp/server.log"; then
+ 	fp=$(grep -o "fingerprint: [0-9a-f ]*" "$tmp/server.log" | head -1 | sed 's/fingerprint: //; s/ //g')
+ 	for side in host join third; do
+@@ -120,6 +121,7 @@ if [ $ok -eq 1 ] && [ -n "${NP_SERVER_BIN:-}" ] && grep -q "TLS on port" "$tmp/s
+ 		grep -q "$fp" "$tmp/$side/netplay/servers.txt" 2>/dev/null || { echo "$side: the server's fingerprint not kept (no TLS?)"; ok=0; }
+ 	done
+ 	grep -q "the key in clear" "$tmp/server.log" && { echo "server: a REG with the key in clear"; ok=0; }
++	grep -q "the ticket in clear" "$tmp/server.log" && { echo "server: a REG with a member's ticket in clear"; ok=0; }
+ 	grep -q "server: nonce" "$tmp/host.log" "$tmp/join.log" && { echo "h1's nonce shown on the OSD"; ok=0; }
+ fi
+ # through a server: the path the session took, and the names
+-- 
+2.43.0
+

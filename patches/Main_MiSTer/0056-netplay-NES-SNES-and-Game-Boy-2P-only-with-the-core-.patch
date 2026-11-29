@@ -1,0 +1,141 @@
+From 6a10ac44c3c7176814eda5070bfc4659a4d88034 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 15:36:18 +0100
+Subject: [PATCH 056/106] netplay: NES, SNES and Game Boy 2P only with the
+ core's OSD option Netplay (the upstream core of the same name opened a room
+ from netplay.ini); T3 NP_PLAIN: no socket, no message
+---
+ support/netplay/netplay.cpp          | 16 +++++++--
+ support/netplay/test/Makefile        |  1 +
+ support/netplay/test/udp_harness.cpp | 49 +++++++++++++++++++++++++++-
+ 3 files changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index c795fc9..90e0644 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2326,15 +2326,25 @@ static bool ao486_has_netplay()
+ 	return confstr_any([](const char *p) { return strstr(p, "O[70:69],Netplay,netplay.ini,") != nullptr; });
+ }
+ 
++// NES, SNES and Game Boy 2P: the netplay core, not the upstream core of the
++// same name (which has no OSD option "Netplay" and no mailbox): Main must not
++// start netplay.ini's mode for it
++static bool has_netplay_option(const char *bits)
++{
++	char want[32];
++	snprintf(want, sizeof(want), "%s,Netplay,", bits);
++	return confstr_any([&](const char *p) { return strstr(p, want) != nullptr; });
++}
++
+ static int netplay_system()
+ {
+ 	const char *n = user_io_get_core_name();
+ 	if (!strcasecmp(n, "GBA") && gba_has_wireless()) return SYS_GBA;
+ 	if (!strcasecmp(n, "NEOGEO") && neogeo_has_netplay()) return SYS_NEOGEO;
+ 	if (!strcasecmp(n, "AO486") && ao486_has_netplay()) return SYS_AO486;
+-	if (!strcasecmp(n, "NES")) return SYS_NES;
+-	if (!strcasecmp(n, "SNES")) return SYS_SNES;
+-	if (!strcasecmp(n, "GAMEBOY2P")) return SYS_GB2P;
++	if (!strcasecmp(n, "NES")) return has_netplay_option("[89:88]") ? SYS_NES : -1;
++	if (!strcasecmp(n, "SNES")) return has_netplay_option("[59:58]") ? SYS_SNES : -1;
++	if (!strcasecmp(n, "GAMEBOY2P")) return has_netplay_option("[47:46]") ? SYS_GB2P : -1;
+ 	if (arcade_has_netplay()) return SYS_ARCADE;
+ 	return -1;
+ }
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 7f93417..a575b5a 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -17,6 +17,7 @@ test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_fee
+ 	./test_rfu_link
+ 	./run_udp_test.sh
+ 	NP_OSD=1 ./run_udp_test.sh
++	@for s in nes snes gb2p; do d=$$(mktemp -d); NP_SYSTEM=$$s NP_PLAIN=1 ./udp_harness host $$d 0 || exit 1; rm -rf $$d; done
+ 	NP_SYSTEM=snes ./run_udp_test.sh
+ 	NP_SYSTEM=snes NP_OSD=1 ./run_udp_test.sh
+ 	NP_SYSTEM=gb2p ./run_udp_test.sh
+diff --git a/support/netplay/test/udp_harness.cpp b/support/netplay/test/udp_harness.cpp
+index 5f5bdfd..67c69a4 100644
+--- a/support/netplay/test/udp_harness.cpp
++++ b/support/netplay/test/udp_harness.cpp
+@@ -89,6 +89,8 @@ void arcade_sw_send()
+ extern "C" int mount(const char *, const char *, const char *, unsigned long, const void *) { return 0; }
+ extern "C" int umount2(const char *, int) { return 0; }
+ 
++static bool plain = false;   // NP_PLAIN: the upstream NES/SNES/GB2P core (same name, no OSD option "Netplay")
++
+ char *user_io_get_confstr(int index)
+ {
+ 	static char a[] = "NES", sa[] = "SNES", ga[] = "GAMEBOY2P", b[] = "V,v261030";
+@@ -106,7 +108,12 @@ char *user_io_get_confstr(int index)
+ 	// ao486 as ao486.sv's CONF_STR with the network card (SPEC.md 15)
+ 	static char pn[] = "AO486", pnet[] = "P2O[66],Network,Off,On", pnp[] = "P2O[70:69],Netplay,netplay.ini,Off,Host,Join";
+ 	if (ao486) return index == 0 ? pn : index == 1 ? pnet : index == 2 ? pnp : index == 3 ? b : nullptr;
+-	return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? b : nullptr;
++	// NES, SNES, Game Boy 2P: the netplay cores' option "Netplay"; NP_PLAIN: the
++	// upstream core of the same name, without it
++	static char no[] = "O[89:88],Netplay,netplay.ini,Off,Host,Join", so[] = "O[59:58],Netplay,netplay.ini,Off,Host,Join";
++	static char go[] = "O[47:46],Netplay,netplay.ini,Off,Host,Join";
++	if (plain) return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? b : nullptr;
++	return index == 0 ? (gb2p ? ga : snes ? sa : a) : index == 1 ? (gb2p ? go : snes ? so : no) : index == 2 ? b : nullptr;
+ }
+ 
+ static uint32_t osd_netplay = 0;            // NES [89:88], SNES [59:58], GB2P [47:46], arcade [127:126]: 0 = netplay.ini, 2 Host, 3 Join
+@@ -754,6 +761,44 @@ static int run_ao486(bool host)
+ 	return ok ? 0 : 1;
+ }
+ 
++// This process's open sockets (/proc/self/fd), so other tests on the same
++// ports cannot change the result
++static int own_sockets()
++{
++	int n = 0;
++	if (DIR *d = opendir("/proc/self/fd"))
++	{
++		while (dirent *e = readdir(d))
++		{
++			char link[64] = {}, path[300];
++			snprintf(path, sizeof(path), "/proc/self/fd/%s", e->d_name);
++			if (readlink(path, link, sizeof(link) - 1) > 0 && !strncmp(link, "socket:", 7)) n++;
++		}
++		closedir(d);
++	}
++	return n;
++}
++
++// NP_PLAIN: the upstream core of the same name. netplay.ini says host, but
++// Main must not start: no socket, no netplay message on the OSD.
++static int run_plain(const char *ext)
++{
++	std::string game = std::string("game") + ext;
++	make_rom(getFullPath(game.c_str()));
++	fpga = new FakeFpga(0, gb2p ? SYS_GB2P : snes ? SYS_SNES : SYS_NES);
++	int before = own_sockets();
++	netplay_start();
++	netplay_note_file(game.c_str(), 1, 0);
++	for (uint64_t t = now_ms(); now_ms() - t < 1500; usleep(10000)) netplay_poll();
++	int opened = own_sockets() - before;
++	bool quiet = osd_log.find("Netplay") == std::string::npos;
++	bool ok = opened == 0 && quiet;
++	printf("%s plain %s core: %d sockets opened, OSD %s\n", ok ? "PASS" : "FAIL",
++	       gb2p ? "GAMEBOY2P" : snes ? "SNES" : "NES", opened, quiet ? "quiet" : osd_log.c_str());
++	netplay_stop();
++	return ok ? 0 : 1;
++}
++
+ int main(int argc, char **argv)
+ {
+ 	snes = getenv("NP_SYSTEM") && !strcasecmp(getenv("NP_SYSTEM"), "snes");
+@@ -793,6 +838,8 @@ int main(int argc, char **argv)
+ 		        getenv("NP_DIRECT") ? getenv("NP_DIRECT") : "yes");
+ 	fclose(f);
+ 
++	plain = getenv("NP_PLAIN") != nullptr;
++	if (plain) return run_plain(ext);
+ 	if (arcade) return run_arcade(host, osd, want);
+ 	if (gba) return run_gba(host);
+ 	if (ao486) return run_ao486(host);
+-- 
+2.43.0
+

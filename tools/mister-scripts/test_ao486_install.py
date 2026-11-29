@@ -20,7 +20,8 @@ and a CD image. Then:
   6. the script refuses while the ao486 core runs (/tmp/CORENAME)
   7. shortcuts: the menu's MGL files that start the ao486 core with a disk
      that got the menu are copied to _Netplay/_DOS Games with the core
-     _Netplay/ao486_netplay; not for the Windows disk, not other cores' MGLs,
+     _Netplay/_Cores/ao486_netplay (a copy from v0.7 with _Netplay/ao486_netplay
+     is ours and gets it too); not for the Windows disk, not other cores' MGLs,
      a file of the user's there is left alone, the originals are unchanged;
      the uninstall removes only ours
 """
@@ -88,14 +89,16 @@ def run(*extra):
 shutil.rmtree(out, ignore_errors=True)
 fat = os.path.join(out, "fat")
 games = os.path.join(out, "games", "AO486")
-for d in ("_DOS Games", "_Netplay/_DOS Games", "_Console"):
+for d in ("_DOS Games", "_Netplay/_DOS Games", "_Netplay/_Cores", "_Console"):
     os.makedirs(os.path.join(fat, d))
-open(os.path.join(fat, "_Netplay", "ao486_netplay_20261117.rbf"), "wb").write(b"rbf")
+open(os.path.join(fat, "_Netplay", "_Cores", "ao486_netplay_20261117.rbf"), "wb").write(b"rbf")
 MGL = '<mistergamedescription>\n    <rbf>%s</rbf>\n    <file delay="0" type="s" index="2" path="%s"/>\n    <reset delay="1"/>\n</mistergamedescription>\n'
 mgl_doom = MGL % ("_computer/ao486", "media/doom/doom.vhd")
 for name, text in (("Doom.mgl", mgl_doom), ("Win.mgl", MGL % ("_computer/ao486", "media/win95/win95.vhd")),
                    ("Mario.mgl", MGL % ("_Console/SNES", "media/doom/doom.vhd"))):
     open(os.path.join(fat, "_DOS Games", name), "w").write(text)
+# Doom's copy from v0.7, with the core where it was then
+open(os.path.join(fat, "_Netplay", "_DOS Games", "Doom.mgl"), "w").write(mgl_doom.replace("_computer/ao486", "_Netplay/ao486_netplay"))
 mine = os.path.join(fat, "_Netplay", "_DOS Games", "Mine.mgl")
 open(mine, "w").write(MGL % ("_computer/ao486", "media/plain/plain.vhd"))
 media = os.path.join(games, "media")
@@ -173,7 +176,7 @@ installed = open(doom, "rb").read()
 npm = os.path.join(fat, "_Netplay", "_DOS Games")
 check("Shortcuts: 1 in Netplay -> DOS Games" in r.stdout, "shortcuts: the count")
 d = open(os.path.join(npm, "Doom.mgl")).read() if os.path.exists(os.path.join(npm, "Doom.mgl")) else ""
-check(d == mgl_doom.replace("_computer/ao486", "_Netplay/ao486_netplay"), "shortcuts: Doom's copy starts _Netplay/ao486_netplay, the rest the same")
+check(d == mgl_doom.replace("_computer/ao486", "_Netplay/_Cores/ao486_netplay"), "shortcuts: Doom's copy starts _Netplay/_Cores/ao486_netplay, the rest the same")
 check(not os.path.exists(os.path.join(npm, "Win.mgl")) and not os.path.exists(os.path.join(npm, "Mario.mgl")),
       "shortcuts: none for the Windows disk or another core")
 check(open(mine).read() == MGL % ("_computer/ao486", "media/plain/plain.vhd"), "shortcuts: the user's own file left alone")

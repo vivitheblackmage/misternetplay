@@ -1,5 +1,190 @@
 # Release notes
 
+## v0.8: Satellaview
+
+The netplay server now broadcasts a whole **Satellaview (BS-X) town** to the
+SNES netplay core: news, articles, scanned magazines, polls and quizzes, a
+radio, TV channels, programs to download, high scores and member cards, and a
+boss fight and a PvP arena that everyone in town plays together. On the MiSTer
+itself the main menu got a matchmaker, music modules play natively, and the
+connection to the server is encrypted.
+
+### On the MiSTer
+
+#### New: the Satellaview town (SNES)
+
+- Load a BS-X game (a `.bs` file, or `bsx_bios.rom`, your own dump) in the
+  **SNES netplay core** with `server=` and `key=` set in `netplay.ini`: the town
+  comes from the server and is refreshed every 30 seconds. `bsx=` chooses
+  `server` (the default), `sd` (SatData on the SD card) or `off`.
+- Your BS-X name comes from `netplay.ini`, so the BIOS does not ask for one;
+  money and progress are shared between `.bs` games.
+- **Programs** from the server's broadcast list (`.bs` games, MSU-1 packs):
+  pick one in town and it streams in and starts by itself. It lives in memory
+  only; `bsx_keep=on` keeps a copy on the SD card. A program can be booked
+  before its time and shows in the BIOS's Home. The BS-X clock follows the
+  broadcast's time zone.
+- **Fixed** in the SNES core: writes to the BS-X PSRAM and memory pack could be
+  lost, which showed as "Error 21" on downloaded programs.
+
+#### New: high scores
+
+- The NES and SNES netplay cores watch a game's score in its RAM and the MiSTer
+  posts it to the server (a description per game; Kung Fu and Super Mario World
+  are built in). The lists are in town and on the server's status page, by
+  member card.
+
+#### New: the matchmaker in the main menu
+
+- **Netplay → Host** lists the server's games for each system, **Netplay →
+  Join** the open rooms (within seconds of a boot).
+- A notice shows when a room opens while the menu is up; Join has a switch to
+  turn notices off (`notify=`).
+- In town, a server game opens a room as host, and a room joins it.
+- The netplay cores moved to `_Netplay/_Cores`; **Scripts → netplay_on** moves
+  older versions out of the way.
+
+#### New: music on the MiSTer
+
+- The town's radio plays through MSU-1 with a Winamp-style screen, a spectrum
+  and the playlist; Select shows a module's tracker view.
+- Music modules (MOD, S3M, XM, IT) play natively on the MiSTer (libxmp).
+
+#### New: updates
+
+- **The MiSTers:** the release's "SD card" folder has
+  `downloader_misternetplay.ini`. With it in the root of the SD card,
+  update_all (or downloader) also brings netplay's next releases: new
+  netplay cores, `MiSTer_online` and the scripts. It never touches `MiSTer`,
+  `MiSTer.ini`, `netplay.ini` or other cores, and nothing needs ticking in
+  update_all. After an update the MiSTer says so; run Scripts, `netplay_on`.
+  Delete the file to update by hand instead.
+- **The server:** the admin page's Updates shows when a new release is out,
+  and Install fetches the server for that computer, checks it against the
+  release's signed list and restarts the server (a Raspberry Pi through its
+  service). `updates=off` turns it off.
+- From v0.8 on, then, the next releases come by themselves. This one is
+  installed as before.
+
+#### New: the server's version
+
+- The server says its version (`/version`, the status page, the admin
+  page). A MiSTer tells its player when the server is not an official
+  release (a modified build), is older, or is of another version.
+- Hardening: what a MiSTer reads from a server or another player (the
+  netplay packets, the town's broadcast and programs, score descriptions,
+  music modules and MP3) was fuzzed with AddressSanitizer.
+
+#### New: an encrypted connection and member cards
+
+- The MiSTer talks to the server over TLS on the same port. The server's
+  certificate is pinned on first contact (`server_pin=`, written by itself) and
+  the key is never sent in clear. Older binaries still connect over plain HTTP.
+- Each MiSTer has its own member card (a key of its own, nothing to type); a
+  member's name is theirs alone on that server, 12 characters at most.
+  `member=off` plays without one.
+
+### The town (on the server)
+
+- **News** from RSS and Atom feeds (YouTube, GitHub, Reddit, Bluesky) and from
+  webhooks, approved by the owner first; each item opens with its full text.
+- **Articles** with pictures, slideshows and colours of their own; magazines
+  made from articles; a daily paper.
+- **Scanned magazines** on a shelf, with a reader: overview, zoom, smooth
+  scrolling, page turns, and marked articles with their text.
+  `make-magazine.bat` turns scans into a magazine on a PC.
+- **Polls, quizzes and a live quiz**, a challenge board that updates while it
+  is open (a new challenge, "I'm in" or a message shows at once), the game of
+  the week, a news ticker, and who is in town.
+- **The radio**: stations with on-air hours and a library. The server takes MP3,
+  WAV, OGG, SID, SPC, NSF, GBS, VGM and modules, and converts them itself.
+- **TV channels**, and **the town's week**: the programs, the radio, the TV
+  channels, the boss's comings, live quizzes, the players' challenges and the
+  game of the week, day by day, in town and as a web page (`/schedule`,
+  linked from the status page; the owner can keep it to the admin page).
+- **Member Office**: your card, matches, high scores and boss fights.
+- Edits wait up to 15 minutes (`bsx_hold=`) so the town does not reload for
+  everyone at each change; something going on air goes out at once.
+
+#### Boss fight and the arena (`events=`)
+
+- **A boss comes to town** on a schedule, and everyone fights it together in a
+  16-bit side-view battle with time bars. The commands are Attack, Magic,
+  Items and Guard. Bosses have elements, phases, barriers, parts to break and
+  secrets to find with Scope. Each player has one life; a friend's Phoenix Down
+  brings you back.
+- Players earn **XP, levels and shards**. In the **armory** they pick one of
+  four heroes (each a little different) and its colours, and buy and refine
+  gear (+1 to +9).
+- **Spells**: each player wears four, the same in the boss fight and the
+  arena. Fire, Ice, Bolt, Cure and Life are everyone's; Holy, Drain, Poison,
+  Slow, Silence, Regen, Haste and Dispel are bought with shards.
+- **Boss rush**: several bosses in a row, each on its own arena, with a ranking.
+- **Bosses of your own**, made from the drawn ones: name, look, weakness and
+  strength, temper, and the names of phases and moves. Their strength stays
+  their base's, so they stay fair.
+- **The arena**: real-time duels, one against one. Spells take 1.5 seconds and
+  stay hidden until they land; Reflect, Protect, Shell and Guard answer them.
+  Duels give a rating and shards.
+- **Battlefields**: each boss on its own arena (a ruined temple in the clouds, a
+  sunken temple), the duels in a cave; or the Heavenly Core or a starfield for
+  every boss; or a picture of your own. The owner can also give the boss its
+  own frames (PNG, made to fit the SNES).
+- **Battle music** through MSU-1 (MP3): one for the arena's duels, one sent
+  with a boss, and one on each boss of your own; in a boss rush each boss
+  plays its own.
+- `events=on` in the server's ini turns all of this on; it is off in a new ini.
+
+### The server
+
+- **Broadcast Studio**, the admin page (from the home network only): the town's
+  map and buildings with preview and undo, articles, polls, radio, programs, TV,
+  magazines, events, players and member cards (open, required or approve), the
+  history, backups, Features, Look (your logo and heading font) and Help.
+- The status page and the admin page are redone: dark by default with a light
+  mode, MiSTer-Kun (the MiSTer FPGA cat) in the page's colours, and the
+  server's own heading font. The status page has Rooms
+  and Games as tabs, and on a wide window its table scrolls with its pages
+  under it. The admin page's sections have tabs.
+- A program's parts come from the server in one connection: the boss fight
+  and the arena load faster.
+- New ini lines: `bsx=` and `events=` (both off in a new ini), `members=`,
+  `games=`, `scores=`, `history=`, `history_months=`, `bsx_hold=`, `bsx_tz=`,
+  `bsx_schedule_page=`, `updates=`.
+- Security: reviews of the server, its TLS and the webhooks (27 fixes),
+  lockouts after wrong keys, and storage that survives a crash.
+- Optional: Tesseract on the server reads the marked text in magazines (OCR).
+
+### Updating
+
+From any earlier version (v0.1 to v0.7):
+
+1. Update the server first: the MiSTers need it for TLS, the matchmaker and the
+   town.
+2. Copy everything in the new `SD card` folder onto the card and run
+   **Scripts → netplay_on**. New are `MiSTer_online`,
+   `NES_netplay_20261121.rbf` and `SNES_netplay_20261122.rbf`; the other cores
+   are unchanged. netplay_on moves the cores to `_Netplay/_Cores`, removes
+   older copies, points the DOS shortcuts at the new place, and puts your
+   normal MiSTer binary back as `MiSTer_offline` if a release before v0.5
+   saved a netplay one there.
+3. Your `netplay.ini` stays as it is: the settings now come as
+   `netplay.ini.example`. New, optional lines: `bsx=`, `bsx_keep=`, `notify=`,
+   `member=` (see the example).
+
+#### Fixed
+
+- Copying a release onto the SD card replaced your `netplay.ini` (your
+  `server=`, `key=` and `name=`). Releases now carry `netplay.ini.example`, and
+  netplay_on makes `netplay.ini` from it only when you have none.
+- The boss fight and the arena no longer show a black screen while they load:
+  the battlefield comes first. On the MiSTer the boss fight could show another
+  boss before the armory (memory left by the program before); it starts clean
+  now. In the arena's lobby the other players show from their first part.
+
+For the town you need your own BS-X BIOS dump. Programs, magazines and music
+are the server owner's own and are not included.
+
 ## v0.7: ao486 (PC) network games, the Netplay folder
 
 ### Changed: the netplay cores have their own folder

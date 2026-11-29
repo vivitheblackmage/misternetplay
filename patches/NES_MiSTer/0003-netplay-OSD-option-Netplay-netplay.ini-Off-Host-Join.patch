@@ -1,8 +1,8 @@
-From fbf4d6de94d9a98b22f3392947dbaaff691827bb Mon Sep 17 00:00:00 2001
+From 19bf82c450efabbd448cda391b9ff58bfa58cfaf Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sun, 1 Nov 2026 01:05:42 +0100
-Subject: [PATCH] netplay: OSD option "Netplay" (netplay.ini/Off/Host/Join),
- status [89:88]
+Subject: [PATCH 3/5] netplay: OSD option "Netplay"
+ (netplay.ini/Off/Host/Join), status [89:88]
 
 Read by Main_MiSTer when a game is loaded; 0 keeps netplay.ini's mode=.
 Bitmap comment notes the bits above 63.

@@ -1,0 +1,38 @@
+From fbe06367888a125aee89e20ef07a60d43cadfa0b Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 23:17:29 +0100
+Subject: [PATCH 064/106] udp_harness: NP_CORE_VERSION and NP_SNES_RAM, so a
+ hand test can host for a real MiSTer's core and OSD settings
+---
+ support/netplay/test/udp_harness.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/support/netplay/test/udp_harness.cpp b/support/netplay/test/udp_harness.cpp
+index 4b08d48..59764f7 100644
+--- a/support/netplay/test/udp_harness.cpp
++++ b/support/netplay/test/udp_harness.cpp
+@@ -94,6 +94,11 @@ static bool plain = false;   // NP_PLAIN: the upstream NES/SNES/GB2P core (same
+ char *user_io_get_confstr(int index)
+ {
+ 	static char a[] = "NES", sa[] = "SNES", ga[] = "GAMEBOY2P", b[] = "V,v261030";
++	// NP_CORE_VERSION: a hand test against a real MiSTer needs its core's
++	// version ("V,v" + BUILD_DATE), or the host refuses it as another build
++	static bool ver_set = false;
++	if (!ver_set && getenv("NP_CORE_VERSION")) snprintf(b, sizeof(b), "V,v%.6s", getenv("NP_CORE_VERSION"));
++	ver_set = true;
+ 	static char aa[] = "JTBUBL", an[] = "O[127:126],Netplay,netplay.ini,Off,Host,Join";
+ 	// as jtframe sends it: "JTBUBL;;DIP;...;O[127:126],Netplay,...;R0,Reset;V,v..."
+ 	// (an empty item after the name, which user_io_get_confstr() returns as NULL)
+@@ -127,7 +132,8 @@ uint32_t user_io_status_get(const char *opt, int)
+ 	if (!strcmp(opt, gba || neogeo ? "[46:45]" : arcade ? "[127:126]" : gb2p ? "[47:46]" : snes ? "[59:58]" : "[89:88]")) return osd_netplay;
+ 	if (arcade || neogeo) return 0;   // Neo Geo: AES, NTSC, UniBIOS, DIPs off
+ 	if (gb2p) return !strcmp(opt, "[6]") ? status6 : 0;
+-	if (snes && (!strcmp(opt, "[22:21]") || !strcmp(opt, "[45:44]"))) return 1;   // WRAM/ARAM 00FF
++	// WRAM/ARAM 00FF; NP_SNES_RAM: another value (a hand test against a real MiSTer's OSD)
++	if (snes && (!strcmp(opt, "[22:21]") || !strcmp(opt, "[45:44]"))) return getenv("NP_SNES_RAM") ? atoi(getenv("NP_SNES_RAM")) & 3 : 1;
+ 	if (!strcmp(opt, "[66:65]")) return 1;   // RAM Clear $00
+ 	if (!strcmp(opt, "[20]")) return 1;      // cheats off
+ 	return 0;
+-- 
+2.43.0
+

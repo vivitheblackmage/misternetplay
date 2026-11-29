@@ -1,9 +1,9 @@
 From 1d8ab718b2cc9f96a606fcc74e88eefab168375e Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sun, 8 Nov 2026 18:24:18 +0100
-Subject: [PATCH 23/42] netplay: arcade rooms in _Arcade/_Netplay: one MRA per
- waiting room, a copy of the player's own with the room id; loading it joins
- that room
+Subject: [PATCH 023/106] netplay: arcade rooms in _Arcade/_Netplay: one MRA
+ per waiting room, a copy of the player's own with the room id; loading it
+ joins that room
 ---
  support/netplay/netplay.cpp          | 187 ++++++++++++++++++++++++++-
  support/netplay/test/Makefile        |   1 +

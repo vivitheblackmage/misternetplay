@@ -3,12 +3,13 @@
 #
 #   tools/deploy.sh <mister-ip> [core|main|ini|arcade|all] [--no-reboot]
 #
-#   core  NES_MiSTer/output_files/NES.rbf  -> /media/fat/_Netplay/NES_netplay_<build date>.rbf
-#         SNES_MiSTer/output_files/SNES.rbf -> /media/fat/_Netplay/SNES_netplay.rbf
-#         Gameboy2P_MiSTer/output_files/Gameboy.rbf -> /media/fat/_Netplay/GAMEBOY2P_netplay.rbf
-#         GBA_MiSTer/output_files/GBA.rbf -> /media/fat/_Netplay/GBA_netplay.rbf (wireless adapter, SPEC.md 13)
-#         NeoGeo, ao486 the same; an old copy in _Console/_Computer is removed
-#         (game shortcuts would start it instead of the normal core)
+#   core  NES_MiSTer/output_files/NES.rbf  -> /media/fat/_Netplay/_Cores/NES_netplay_<build date>.rbf
+#         SNES_MiSTer/output_files/SNES.rbf -> /media/fat/_Netplay/_Cores/SNES_netplay_<build date>.rbf
+#         Gameboy2P_MiSTer/output_files/Gameboy.rbf -> .../_Cores/GAMEBOY2P_netplay_<build date>.rbf
+#         GBA_MiSTer/output_files/GBA.rbf -> .../_Cores/GBA_netplay_<build date>.rbf (wireless adapter, SPEC.md 13)
+#         NeoGeo, ao486 the same (SPEC.md 1.1); an old copy in _Console,
+#         _Computer, _Netplay or _Cores is removed (game shortcuts would start
+#         one in _Console instead of the normal core)
 #         (each when built)
 #   main  Main_MiSTer/bin/MiSTer           -> /media/fat/MiSTer_online, plus
 #         Scripts/netplay_on.sh and netplay_off.sh to switch (your MiSTer is kept)
@@ -41,16 +42,16 @@ ssh_opts=(-o StrictHostKeyChecking=accept-new)
 
 if [[ "$what" == core || "$what" == all ]]; then
 	n=0
-	ssh "${ssh_opts[@]}" "root@$host" 'mkdir -p /media/fat/_Netplay'
+	ssh "${ssh_opts[@]}" "root@$host" 'mkdir -p /media/fat/_Netplay/_Cores'
 	for c in NES:NES_MiSTer/output_files/NES.rbf SNES:SNES_MiSTer/output_files/SNES.rbf \
 	         GAMEBOY2P:Gameboy2P_MiSTer/output_files/Gameboy.rbf GBA:GBA_MiSTer/output_files/GBA.rbf \
 	         NeoGeo:NeoGeo_MiSTer/output_files/NeoGeo.rbf ao486:ao486_MiSTer/output_files/ao486.rbf; do
 		rbf="$root/${c#*:}"
 		[ -f "$rbf" ] || continue
 		name="${c%%:*}_netplay_$(date -r "$rbf" +%Y%m%d).rbf"
-		ssh "${ssh_opts[@]}" "root@$host" "cd /media/fat && rm -f _Console/${c%%:*}_netplay*.rbf _Computer/${c%%:*}_netplay*.rbf _Netplay/${c%%:*}_netplay*.rbf"
-		scp "${ssh_opts[@]}" "$rbf" "root@$host:/media/fat/_Netplay/$name"
-		echo "core -> /media/fat/_Netplay/$name"
+		ssh "${ssh_opts[@]}" "root@$host" "cd /media/fat && rm -f _Console/${c%%:*}_netplay*.rbf _Computer/${c%%:*}_netplay*.rbf _Netplay/${c%%:*}_netplay*.rbf _Netplay/_Cores/${c%%:*}_netplay*.rbf"
+		scp "${ssh_opts[@]}" "$rbf" "root@$host:/media/fat/_Netplay/_Cores/$name"
+		echo "core -> /media/fat/_Netplay/_Cores/$name"
 		n=$((n + 1))
 	done
 	[ $n -gt 0 ] || { echo "no core built - build one in Quartus first"; exit 1; }

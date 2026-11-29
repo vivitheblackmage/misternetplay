@@ -1,8 +1,8 @@
 From c65e45a3d1de52cb565d315b14d05366f199ba1c Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sat, 14 Nov 2026 22:49:42 +0100
-Subject: [PATCH 46/46] netplay: Neo Geo diagnostics file gets the core's event
- trace
+Subject: [PATCH 046/106] netplay: Neo Geo diagnostics file gets the core's
+ event trace
 ---
  support/netplay/netplay.cpp | 13 +++++++++++--
  1 file changed, 11 insertions(+), 2 deletions(-)

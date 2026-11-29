@@ -1,7 +1,7 @@
 From 903bf6ed146db39b84250faf3a1528cc04ec481a Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 10 Nov 2026 22:17:56 +0100
-Subject: [PATCH 33/42] netplay: the wireless adapter polls its mailbox every
+Subject: [PATCH 033/106] netplay: the wireless adapter polls its mailbox every
  100 us only while the game talks to it (50% CPU otherwise)
 ---
  support/netplay/netplay.cpp | 8 +++++---

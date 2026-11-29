@@ -1,0 +1,846 @@
+From 7055147aab856cfb5a15518bcdcfa809c8e47833 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 21:30:03 +0100
+Subject: [PATCH 093/106] BS-X: programs of the broadcast list, fetched into
+ Programs and started
+
+A line of the town's list "programs" ("play SNES <id>" in the matchmaker's
+index) starts a fetch on its own thread into <SNES games>/Programs/<title>/:
+the manifest, then each file kept with the server's tag (fetched once, a
+changed one again; a cut one goes on from its .part with Range). The OSD
+shows the progress; then Netplay goes Off and the game loads as if picked,
+its .msu and tracks next to it. http_stream takes extra request lines and a
+206. T3x test_bsx_program against the real server (SPEC 16.8).
+---
+ support/netplay/http_req.cpp              |   6 +-
+ support/netplay/http_req.h                |  13 +-
+ support/netplay/netplay.cpp               |   5 +
+ support/netplay/netplay.h                 |   2 +
+ support/netplay/test/Makefile             |   8 +-
+ support/netplay/test/test_bsx_program.cpp | 242 ++++++++++++++++++++
+ support/snes/bsx.cpp                      |  65 ++++++
+ support/snes/bsx_program.cpp              | 260 ++++++++++++++++++++++
+ support/snes/bsx_program.h                |  64 ++++++
+ 9 files changed, 655 insertions(+), 10 deletions(-)
+ create mode 100644 support/netplay/test/test_bsx_program.cpp
+ create mode 100644 support/snes/bsx_program.cpp
+ create mode 100644 support/snes/bsx_program.h
+
+diff --git a/support/netplay/http_req.cpp b/support/netplay/http_req.cpp
+index ad70e71..3b86aaf 100644
+--- a/support/netplay/http_req.cpp
++++ b/support/netplay/http_req.cpp
+@@ -546,12 +546,12 @@ int http_request(const std::string &host, uint16_t port, const char *method, con
+ 
+ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+                 const std::function<bool(const char *, size_t)> &on_data,
+-                const std::function<bool()> &stop, std::string *head_out)
++                const std::function<bool()> &stop, std::string *head_out, const std::string &extra)
+ {
+ 	Link l;
+ 	l.wait_ms = 10000;
+ 	l.deadline = mono_ms() + REQUEST_MAX;   // until the stream starts (its body may go on for hours)
+-	if (open_link(l, host, port, "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n\r\n", stop) != OPEN_OK)
++	if (open_link(l, host, port, "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\nConnection: close\r\n" + extra + "\r\n", stop) != OPEN_OK)
+ 		return -1;
+ 	std::string head;
+ 	int code = -1;
+@@ -570,7 +570,7 @@ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+ 				continue;
+ 			}
+ 			if (sscanf(head.c_str(), "HTTP/1.%*d %d", &code) != 1) { code = -1; break; }
+-			if (code != 200) break;
++			if (code != 200 && code != 206) break;
+ 			if (head_out) *head_out = head.substr(0, hdr);
+ 			l.deadline = 0;
+ 			if (head.size() > hdr + 4 && !on_data(head.data() + hdr + 4, head.size() - hdr - 4)) break;
+diff --git a/support/netplay/http_req.h b/support/netplay/http_req.h
+index a7d33a8..837e4d0 100644
+--- a/support/netplay/http_req.h
++++ b/support/netplay/http_req.h
+@@ -27,14 +27,17 @@ int http_request(const std::string &host, uint16_t port, const char *method, con
+                  const std::function<bool()> &stop);
+ 
+ std::string http_url_enc(const std::string &in);
+-// A GET whose answer goes on (the radio): the body to on_data as it comes,
+-// until the server closes, on_data returns false or stop() says so. The
+-// status code, or -1 when the server did not answer.
++// A GET whose answer goes on (the radio, a program's files): the body to
++// on_data as it comes, until the server closes, on_data returns false or
++// stop() says so. The status code (200, or 206 for a Range), or -1 when the
++// server did not answer.
+ // head: the answer's header lines, filled before the first on_data (the
+-// radio's clock, X-Radio-At).
++// radio's clock, X-Radio-At). extra: more request header lines, each ending
++// in \r\n ("Range: bytes=N-\r\n").
+ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+                 const std::function<bool(const char *, size_t)> &on_data,
+-                const std::function<bool()> &stop, std::string *head = nullptr);
++                const std::function<bool()> &stop, std::string *head = nullptr,
++                const std::string &extra = "");
+ 
+ // http_tls_setup: where the fingerprints are kept (Main: netplay/servers.txt;
+ // "": in memory only), and netplay.ini's server_pin= for its server (64 hex
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 3a75f1a..57148d0 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2749,6 +2749,11 @@ void netplay_set_host()
+ 	user_io_status_set(osd_netplay_bits(), 2);   // osd_modes[2]: Host
+ }
+ 
++void netplay_set_off()
++{
++	user_io_status_set(osd_netplay_bits(), 1);   // osd_modes[1]: Off
++}
++
+ bool netplay_start_core(const std::string &core, const std::string &kind, const std::string &id)
+ {
+ 	const MenuSystem *ms = menu_system(core);
+diff --git a/support/netplay/netplay.h b/support/netplay/netplay.h
+index 11e2d5e..202de62 100644
+--- a/support/netplay/netplay.h
++++ b/support/netplay/netplay.h
+@@ -36,6 +36,8 @@ bool netplay_start_core(const std::string &core, const std::string &kind, const
+ // The core's Netplay option to Host (a server game started from the town
+ // opens a room; a room picked there joins through its file).
+ void netplay_set_host();
++// ... and to Off (a program of the broadcast list: one player, SPEC 16.8).
++void netplay_set_off();
+ bool netplay_neogeo_before(const char *name, int cd_en);
+ void netplay_neogeo_data(int index, uint32_t offset, const uint8_t *data, uint32_t len);
+ void netplay_neogeo_loaded(const char *name, int cd_en, uint32_t config);
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 043a0a2..73be410 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -16,10 +16,11 @@ BEAR_INC := -I$(BEAR_DIR)/inc
+ HDRS     := ../netplay_proto.h ../netplay_session.h fake_fpga.h
+ 
+ .PHONY: test clean
+-test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_tls test_bsx_save udp_harness test_menu_mgl
++test: test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link test_bsx_feed test_bsx_net test_bsx_program test_bsx_radio test_score test_member test_tls test_bsx_save udp_harness test_menu_mgl
+ 	./test_netplay
+ 	./test_bsx_feed
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_net
++	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_program
+ 	./test_bsx_radio
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_score
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_member
+@@ -110,6 +111,9 @@ test_score: test_score.cpp ../score_logic.cpp ../score_logic.h ../http_req.cpp .
+ test_bsx_radio: test_bsx_radio.cpp ../../snes/bsx_radio.cpp ../../snes/bsx_radio.h ../http_req.cpp ../http_req.h radio_a.mp3 radio_b.mp3 $(BEAR)
+ 	$(CXX) $(CXXFLAGS) -I../../../lib $(BEAR_INC) -o $@ test_bsx_radio.cpp ../../snes/bsx_radio.cpp ../http_req.cpp $(BEAR) -lpthread
+ 
++test_bsx_program: test_bsx_program.cpp ../../snes/bsx_program.cpp ../../snes/bsx_program.h ../http_req.cpp ../http_req.h $(BEAR)
++	$(CXX) $(CXXFLAGS) $(BEAR_INC) -o $@ test_bsx_program.cpp ../../snes/bsx_program.cpp ../http_req.cpp $(BEAR) -lpthread
++
+ test_bsx_net: test_bsx_net.cpp ../../snes/bsx_net.cpp ../../snes/bsx_net.h ../http_req.cpp ../http_req.h ../member.cpp ../member.h $(MONO_O) $(BEAR)
+ 	$(CXX) $(CXXFLAGS) -I$(MONO_DIR) $(BEAR_INC) -o $@ test_bsx_net.cpp ../../snes/bsx_net.cpp ../http_req.cpp ../member.cpp $(MONO_O) $(BEAR) -lpthread
+ 
+@@ -163,5 +167,5 @@ udp_harness: $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../netplay.h ../member.cpp
+ 	  -o $@ $(ENGINE) $(RFU) $(SCORE) ../netplay.cpp ../member.cpp ../menu_mgl.cpp ../../snes/bsx_save.cpp udp_harness.cpp md5.o $(MONO_O) $(BEAR) -lpthread
+ 
+ clean:
+-	rm -f test_menu_mgl test_bsx_feed test_bsx_net test_bsx_radio test_score test_member test_tls test_bsx_save test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o $(MONO_O) $(BEAR)
++	rm -f test_menu_mgl test_bsx_feed test_bsx_net test_bsx_program test_bsx_radio test_score test_member test_tls test_bsx_save test_netplay test_rfu test_rfu_link test_ne2000 test_eth_link udp_harness md5.o $(MONO_O) $(BEAR)
+ 	rm -rf bearssl-obj
+diff --git a/support/netplay/test/test_bsx_program.cpp b/support/netplay/test/test_bsx_program.cpp
+new file mode 100644
+index 0000000..9757aa0
+--- /dev/null
++++ b/support/netplay/test/test_bsx_program.cpp
+@@ -0,0 +1,242 @@
++// T3x (SPEC 16.8): Main's fetch of a broadcast list program
++// (support/snes/bsx_program.cpp). The manifest and the folder name; with
++// NP_BSX_SERVER (a netplay-server binary) against the real server: a program
++// fetched whole into Programs/<title>/, fetched again only when a file
++// changed, a cut download going on from its .part with Range, an unknown
++// program, a wrong key, off the air, and stopping quickly.
++#include <fcntl.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <chrono>
++#include <fstream>
++#include <functional>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <vector>
++#include "../../snes/bsx_program.h"
++#include "../http_req.h"
++
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++static std::string read_file(const std::string &path)
++{
++	std::ifstream f(path, std::ios::binary);
++	std::stringstream s;
++	s << f.rdbuf();
++	return s.str();
++}
++
++static void write_file(const std::string &path, const std::string &data)
++{
++	std::ofstream f(path, std::ios::binary);
++	f << data;
++}
++
++static std::string noise(size_t n, unsigned seed)
++{
++	std::string s(n, 0);
++	for (size_t i = 0; i < n; i++) { seed = seed * 1103515245 + 12345; s[i] = (char)(seed >> 16); }
++	return s;
++}
++
++static void test_manifest()
++{
++	BsxProgramManifest m;
++	std::string good = "NPP1\ntitle\tBS Zelda: week 1\nfile\tZelda 1.smc\t4194816\t400200-6b1a\n"
++	                   "file\tZelda 1.msu\t10\ta-1\nfile\tZelda 1-1.pcm\t20\tb-2\n";
++	CHECK(bsx_program_manifest(good, &m) && m.title == "BS Zelda: week 1" && m.files.size() == 3 &&
++	      m.files[0].name == "Zelda 1.smc" && m.files[0].size == 4194816 && m.files[0].tag == "400200-6b1a", "manifest: good");
++	CHECK(bsx_program_manifest("NPP1\r\nfile\tA.BS\t5\tx\r\n", &m) && m.files.size() == 1 && m.title.empty(), "manifest: CRLF, no title");
++	const char *bad[] = {
++		"NPP2\nfile\ta.bs\t1\tx\n",                         // not ours
++		"NPP1\ntitle\tnothing\n",                             // no files
++		"NPP1\nfile\ta.msu\t1\tx\n",                          // the game first
++		"NPP1\nfile\ta.bs\t1\tx\nfile\tb.txt\t1\tx\n",        // only .msu and .pcm after it
++		"NPP1\nfile\t../a.bs\t1\tx\n",                        // a path
++		"NPP1\nfile\tdir/a.bs\t1\tx\n",
++		"NPP1\nfile\t.hidden.bs\t1\tx\n",
++		"NPP1\nfile\ta:b.bs\t1\tx\n",                         // FAT refuses it
++		"NPP1\nfile\ta.bs\t-1\tx\n",                          // the size
++		"NPP1\nfile\ta.bs\t1\tx y\n",                         // the tag
++		"NPP1\nfile\ta.bs\t1\n",                              // a field short
++		"",
++	};
++	for (const char *b : bad) CHECK(!bsx_program_manifest(b, &m), "manifest: refused %s", b);
++	std::string many = "NPP1\nfile\ta.bs\t1\tx\n";
++	for (int i = 0; i < 300; i++) many += "file\ta-" + std::to_string(i) + ".pcm\t1\tx\n";
++	CHECK(!bsx_program_manifest(many, &m), "manifest: more than 256 files");
++
++	CHECK(bsx_program_folder("BS Zelda: week 1") == "BS Zelda  week 1", "folder: %s", bsx_program_folder("BS Zelda: week 1").c_str());
++	CHECK(bsx_program_folder(" a/b\\c*?.. ") == "a b c", "folder: %s", bsx_program_folder(" a/b\\c*?.. ").c_str());
++	CHECK(bsx_program_folder("") == "Program" && bsx_program_folder("...") == "Program", "folder: empty");
++	std::string long_title(70, 'x');
++	long_title.replace(59, 2, "\xc3\xa5");   // a letter of two bytes across the 60th
++	std::string f = bsx_program_folder(long_title);
++	CHECK(f.size() == 59, "folder: cut at a whole letter (%zu)", f.size());
++}
++
++static pid_t run_server(const char *bin, const std::string &ini)
++{
++	pid_t pid = fork();
++	if (pid == 0)
++	{
++		if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) _exit(126);
++		execl(bin, bin, "-config", ini.c_str(), (char *)nullptr);
++		_exit(127);
++	}
++	return pid;
++}
++
++static BsxProgramGet::State wait_done(BsxProgramGet &g, int ms)
++{
++	for (int t = 0; t < ms && g.state() == BsxProgramGet::RUNNING; t += 20)
++		std::this_thread::sleep_for(std::chrono::milliseconds(20));
++	return g.state();
++}
++
++static std::string md5_of(const std::string &path)
++{
++	std::string cmd = "md5sum '" + path + "'";
++	FILE *p = popen(cmd.c_str(), "r");
++	char buf[64] = {};
++	if (p) { if (!fgets(buf, 33, p)) buf[0] = 0; pclose(p); }
++	return std::string(buf, strnlen(buf, 32));
++}
++
++static void test_server(const char *bin)
++{
++	char tmpl[] = "/tmp/test_bsx_program.XXXXXX";
++	std::string dir = mkdtemp(tmpl);
++	const uint16_t port = 47879;
++	write_file(dir + "/netplay-server.ini", "port=47879\nkey=test key\nbsx=on\n");
++	std::string prog = dir + "/bsx/programs/Test Game";
++	mkdir((dir + "/bsx").c_str(), 0755);
++	mkdir((dir + "/bsx/programs").c_str(), 0755);
++	mkdir(prog.c_str(), 0755);
++	std::vector<std::pair<std::string, std::string>> files = {
++		{ "Test Game.smc", noise(300000, 1) }, { "Test Game.msu", noise(1 << 20, 2) },
++		{ "Test Game-1.pcm", noise(2 << 20, 3) }, { "Test Game-2.pcm", noise(500000, 4) } };
++	for (auto &f : files) write_file(prog + "/" + f.first, f.second);
++	write_file(dir + "/bsx/programs.json", "{\"Test Game\":{\"title\":\"Test: Game\"}}");
++	std::string id = md5_of(prog + "/Test Game.smc");
++	pid_t srv = run_server(bin, dir + "/netplay-server.ini");
++	auto never = [] { return false; };
++	bool up = false;
++	for (int i = 0; i < 100 && !up; i++)
++	{
++		up = http_request("127.0.0.1", port, "GET", "/bsx/program?key=test%20key&id=" + id, "", nullptr, nullptr, 1 << 16, never) == 200;
++		if (!up) std::this_thread::sleep_for(std::chrono::milliseconds(100));
++	}
++	CHECK(up && id.size() == 32, "server: up with the program (%s)", id.c_str());
++
++	std::string games = dir + "/games", local = games + "/Programs/Test  Game";
++	mkdir(games.c_str(), 0755);
++	{
++		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++		CHECK(wait_done(g, 30000) == BsxProgramGet::DONE, "fetch: done (%s)", g.message().c_str());
++		CHECK(g.fetched() == 4 && g.done() == g.total() && g.total() == 300000 + (1 << 20) + (2 << 20) + 500000,
++		      "fetch: 4 files, %llu of %llu", (unsigned long long)g.done(), (unsigned long long)g.total());
++		CHECK(g.game_path() == local + "/Test Game.smc" && g.title() == "Test: Game", "fetch: %s, %s", g.game_path().c_str(), g.title().c_str());
++		bool same = true;
++		for (auto &f : files) same &= read_file(local + "/" + f.first) == f.second;
++		CHECK(same, "fetch: the files are the server's");
++		CHECK(read_file(local + "/.netplay-tags").find("Test Game-2.pcm\t") != std::string::npos, "fetch: the tags kept");
++	}
++	{
++		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++		CHECK(wait_done(g, 10000) == BsxProgramGet::DONE && g.fetched() == 0 && g.done() == g.total(), "again: nothing fetched (%u)", g.fetched());
++	}
++	// a changed file on the server: only that one again
++	files[3].second = noise(400000, 5);
++	write_file(prog + "/" + files[3].first, files[3].second);
++	{
++		struct timespec ts[2] = { { 0, UTIME_NOW }, { time(nullptr) + 5, 0 } };
++		utimensat(AT_FDCWD, (prog + "/" + files[3].first).c_str(), ts, 0);
++		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++		CHECK(wait_done(g, 10000) == BsxProgramGet::DONE && g.fetched() == 1 && read_file(local + "/Test Game-2.pcm") == files[3].second,
++		      "changed: one file fetched (%u)", g.fetched());
++	}
++	// a cut download: its .part goes on with Range
++	{
++		std::string tags = read_file(local + "/.netplay-tags"), tag;
++		size_t at = tags.find("Test Game-1.pcm\t");
++		if (at != std::string::npos) tag = tags.substr(at + 16, tags.find('\n', at) - at - 16);
++		unlink((local + "/Test Game-1.pcm").c_str());
++		write_file(local + "/Test Game-1.pcm.part", files[2].second.substr(0, 700000));
++		std::string rest;
++		std::istringstream in(tags);
++		for (std::string l; std::getline(in, l); )
++			if (l.rfind("Test Game-1.pcm\t", 0) != 0) rest += l + "\n";
++		write_file(local + "/.netplay-tags", rest + "Test Game-1.pcm.part\t" + tag + "\n");
++		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++		CHECK(wait_done(g, 10000) == BsxProgramGet::DONE && g.fetched() == 1 && g.resumed() == 1 &&
++		      read_file(local + "/Test Game-1.pcm") == files[2].second, "resume: went on from the .part (%u %u %s)",
++		      g.fetched(), g.resumed(), g.message().c_str());
++		struct stat st;
++		CHECK(stat((local + "/Test Game-1.pcm.part").c_str(), &st) != 0, "resume: no .part left");
++	}
++	{
++		BsxProgramGet g("127.0.0.1", port, "test key", "00112233445566778899aabbccddeeff", games);
++		CHECK(wait_done(g, 10000) == BsxProgramGet::FAILED && g.message().find("not") != std::string::npos, "unknown: %s", g.message().c_str());
++	}
++	{
++		BsxProgramGet g("127.0.0.1", port, "wrong key", id, games);
++		CHECK(wait_done(g, 10000) == BsxProgramGet::FAILED && g.message().find("key=") != std::string::npos, "wrong key: %s", g.message().c_str());
++	}
++	// stopping in the middle is quick, and leaves what it had
++	unlink((local + "/Test Game-1.pcm").c_str());
++	write_file(local + "/.netplay-tags", "");
++	{
++		auto t0 = std::chrono::steady_clock::now();
++		{
++			BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++			std::this_thread::sleep_for(std::chrono::milliseconds(20));
++		}
++		long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
++		CHECK(ms < 3000, "stop: %ld ms", ms);
++	}
++	// off the air: a time that is not now (all days but today, an hour long, 12 hours away)
++	kill(srv, SIGTERM);
++	waitpid(srv, nullptr, 0);
++	time_t now = time(nullptr);
++	struct tm lt;
++	localtime_r(&now, &lt);
++	int today = (lt.tm_wday + 6) % 7, from = ((lt.tm_hour + 12) % 24) * 60;
++	char meta[200];
++	snprintf(meta, sizeof(meta), "{\"Test Game\":{\"hours\":[{\"days\":%d,\"from\":%d,\"to\":%d}]}}", 0x7F & ~(1 << today), from, from + 60);
++	write_file(dir + "/bsx/programs.json", meta);
++	srv = run_server(bin, dir + "/netplay-server.ini");
++	up = false;
++	for (int i = 0; i < 100 && !up; i++)
++	{
++		up = http_request("127.0.0.1", port, "GET", "/bsx/program?key=test%20key&id=" + id, "", nullptr, nullptr, 1 << 16, never) > 0;
++		if (!up) std::this_thread::sleep_for(std::chrono::milliseconds(100));
++	}
++	{
++		BsxProgramGet g("127.0.0.1", port, "test key", id, games);
++		CHECK(wait_done(g, 10000) == BsxProgramGet::FAILED && g.message().find("off the air") != std::string::npos, "off the air: %s", g.message().c_str());
++	}
++	kill(srv, SIGTERM);
++	waitpid(srv, nullptr, 0);
++	std::string rm = "rm -rf '" + dir + "'";
++	if (system(rm.c_str())) {}
++}
++
++int main()
++{
++	http_tls_setup("", "", 0, "");
++	test_manifest();
++	const char *srv = getenv("NP_BSX_SERVER");
++	struct stat st;
++	if (srv && *srv && stat(srv, &st) == 0) test_server(srv);
++	else printf("SKIP server part: NP_BSX_SERVER not set or missing\n");
++	printf("%s test_bsx_program: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
++	return failed ? 1 : 0;
++}
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 2a305e0..6cfd9c6 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -26,6 +26,7 @@
+ #include "bsx_feed.h"
+ #include "bsx_net.h"
+ #include "bsx_radio.h"
++#include "bsx_program.h"
+ #include "../netplay/netplay.h"
+ #include "../../menu.h"
+ 
+@@ -35,6 +36,10 @@
+ 
+ static BsxFeed *feed;
+ static BsxNet *net;
++static BsxProgramGet *prog;    // a program of the broadcast list being fetched (bsx_program.cpp)
++static std::string net_host, net_key;   // the server the broadcast comes from
++static uint16_t net_port;
++static unsigned long prog_shown;        // when its progress was last shown
+ static BsxRadio *radio;        // the server's radio through the MSU-1 (bsx_radio.cpp)
+ static bool from_net;          // the feed reads the server's broadcast
+ static uint16_t last_ch;       // stream 1's channel at the last poll (the matchmaker)
+@@ -134,6 +139,10 @@ void snes_bsx_radio_sector(uint8_t *buf)
+ void snes_bsx_init(const char *name)
+ {
+ 	DBG("init %s", name ? name : "-");
++	// a game loaded while a program was being fetched: that one is not started
++	// (what it has fetched stays for next time)
++	delete prog;
++	prog = nullptr;
+ 	delete feed;
+ 	feed = nullptr;
+ 	delete net;
+@@ -160,6 +169,9 @@ void snes_bsx_init(const char *name)
+ 		printf("BS-X: asking the server %s:%u for its broadcast\n", host.c_str(), port);
+ 		net = new BsxNet(host, port, key, 30000, player);
+ 		radio = new BsxRadio(host, port, key);
++		net_host = host;
++		net_port = port;
++		net_key = key;
+ 	}
+ 
+ 	std::string dirs[2];
+@@ -206,6 +218,18 @@ static bool matchmaker(uint16_t ch)
+ 	char msg[160];
+ 	bool snes = !strcasecmp(r.core.c_str(), "SNES");
+ 	std::string path;
++	if (r.id == "play")
++	{
++		// a program of the broadcast list (SPEC 16.8): fetched into Programs on
++		// the SD card on its own thread; snes_bsx_poll loads it when it is there
++		if (!snes || net_host.empty()) return false;
++		delete prog;
++		prog = new BsxProgramGet(net_host, net_port, net_key, r.md5, getFullPath(HomeDir()));
++		prog_shown = 0;
++		printf("BS-X: getting the program %s (%s)\n", r.md5.c_str(), r.game.c_str());
++		Info("Getting the program...", 2000);
++		return false;
++	}
+ 	if (r.id == "game")
+ 	{
+ 		// a server game: in this core from its lobby, or another core started for it
+@@ -251,8 +275,49 @@ static bool matchmaker(uint16_t ch)
+ 	return true;
+ }
+ 
++// bsx_program_poll: a program being fetched: its progress now and then, and
++// once it is all there its game loaded (netplay off: one player). True when
++// that load was started.
++static bool bsx_program_poll()
++{
++	if (!prog) return false;
++	char msg[200];
++	switch (prog->state())
++	{
++	case BsxProgramGet::RUNNING:
++		if (!prog_shown || CheckTimer(prog_shown))
++		{
++			uint64_t d = prog->done() >> 20, t = prog->total() >> 20;
++			std::string title = prog->title().substr(0, 28);
++			if (prog->total()) snprintf(msg, sizeof(msg), "Getting %s\n%llu of %llu MB", title.c_str(), (unsigned long long)d, (unsigned long long)t);
++			else snprintf(msg, sizeof(msg), "Getting the program...");
++			Info(msg, 1500);
++			prog_shown = GetTimer(1000);
++		}
++		return false;
++	case BsxProgramGet::FAILED:
++		printf("BS-X: the program: %s\n", prog->message().c_str());
++		Info(prog->message().c_str(), 5000);
++		break;
++	case BsxProgramGet::DONE:
++	{
++		std::string path = prog->game_path();
++		printf("BS-X: the program is here, loading %s\n", path.c_str());
++		delete prog;
++		prog = nullptr;
++		netplay_set_off();
++		user_io_file_tx(path.c_str(), 1, 0, 0, 0);   // (snes_bsx_init: the BS-X state is gone now)
++		return true;
++	}
++	}
++	delete prog;
++	prog = nullptr;
++	return false;
++}
++
+ void snes_bsx_poll()
+ {
++	if (bsx_program_poll()) return;   // (its game is loading: the BS-X state is gone)
+ 	// the town's music off while the radio plays (asked within 2 s, sound coming:
+ // a station off the air gives the town its music back)
+ 	{
+diff --git a/support/snes/bsx_program.cpp b/support/snes/bsx_program.cpp
+new file mode 100644
+index 0000000..57f9946
+--- /dev/null
++++ b/support/snes/bsx_program.cpp
+@@ -0,0 +1,260 @@
++// The broadcast list's programs (SPEC.md 16.8): see bsx_program.h.
++#include "bsx_program.h"
++#include "../netplay/http_req.h"
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static const size_t NAME_MAX_ = 120, FILES_MAX = 256, FOLDER_MAX = 60;
++
++// a plain file name: no path, nothing hidden, nothing FAT refuses
++static bool plain_name(const std::string &n)
++{
++	if (n.empty() || n.size() > NAME_MAX_ || n[0] == '.' || n == "..") return false;
++	for (unsigned char c : n)
++		if (c < 0x20 || c == 0x7F || strchr("/\\:*?\"<>|", c)) return false;
++	return true;
++}
++
++static std::string ext_of(const std::string &n)
++{
++	size_t d = n.rfind('.');
++	std::string e = d == std::string::npos ? "" : n.substr(d);
++	for (auto &c : e) c = (char)tolower((unsigned char)c);
++	return e;
++}
++
++bool bsx_program_manifest(const std::string &text, BsxProgramManifest *out)
++{
++	BsxProgramManifest m;
++	size_t pos = 0;
++	int line = 0;
++	while (pos < text.size())
++	{
++		size_t end = text.find('\n', pos);
++		if (end == std::string::npos) end = text.size();
++		std::string l = text.substr(pos, end - pos);
++		pos = end + 1;
++		if (!l.empty() && l.back() == '\r') l.pop_back();
++		if (line++ == 0)
++		{
++			if (l != "NPP1") return false;
++			continue;
++		}
++		std::vector<std::string> f;
++		size_t s = 0;
++		for (;;)
++		{
++			size_t t = l.find('\t', s);
++			f.push_back(l.substr(s, t == std::string::npos ? std::string::npos : t - s));
++			if (t == std::string::npos) break;
++			s = t + 1;
++		}
++		if (f[0] == "title" && f.size() == 2)
++		{
++			m.title = f[1].substr(0, 200);
++		}
++		else if (f[0] == "file" && f.size() == 4)
++		{
++			if (!plain_name(f[1]) || f[2].empty() || f[2].size() > 12 || f[3].empty() || f[3].size() > 40) return false;
++			for (char c : f[2]) if (c < '0' || c > '9') return false;
++			for (char c : f[3]) if (!isalnum((unsigned char)c) && c != '-') return false;
++			m.files.push_back({ f[1], f[3], strtoull(f[2].c_str(), nullptr, 10) });
++			if (m.files.size() > FILES_MAX) return false;
++		}
++	}
++	if (line == 0 || m.files.empty()) return false;
++	std::string e = ext_of(m.files[0].name);
++	if (e != ".bs" && e != ".sfc" && e != ".smc") return false;
++	for (size_t i = 1; i < m.files.size(); i++)
++	{
++		e = ext_of(m.files[i].name);
++		if (e != ".msu" && e != ".pcm") return false;
++	}
++	*out = m;
++	return true;
++}
++
++std::string bsx_program_folder(const std::string &title)
++{
++	std::string s;
++	for (unsigned char c : title)
++		s += (c < 0x20 || c == 0x7F || strchr("/\\:*?\"<>|", c)) ? ' ' : (char)c;
++	if (s.size() > FOLDER_MAX)
++	{
++		size_t n = FOLDER_MAX;
++		while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;   // (not in the middle of a letter)
++		s.resize(n);
++	}
++	size_t a = s.find_first_not_of(' ');
++	if (a == std::string::npos) return "Program";
++	s = s.substr(a);
++	while (!s.empty() && (s.back() == ' ' || s.back() == '.')) s.pop_back();
++	return s.empty() ? "Program" : s;
++}
++
++static bool file_size(const std::string &p, uint64_t *n)
++{
++	struct stat st;
++	if (stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
++	*n = (uint64_t)st.st_size;
++	return true;
++}
++
++static const char *TAGS = "/.netplay-tags";
++
++static std::map<std::string, std::string> read_tags(const std::string &dir)
++{
++	std::map<std::string, std::string> t;
++	FILE *f = fopen((dir + TAGS).c_str(), "rb");
++	if (!f) return t;
++	char line[512];
++	while (fgets(line, sizeof(line), f))
++	{
++		char *tab = strchr(line, '\t'), *nl = strchr(line, '\n');
++		if (!tab || !nl) continue;
++		*tab = 0;
++		*nl = 0;
++		t[line] = tab + 1;
++	}
++	fclose(f);
++	return t;
++}
++
++static void write_tags(const std::string &dir, const std::map<std::string, std::string> &t)
++{
++	std::string tmp = dir + TAGS + ".new";
++	FILE *f = fopen(tmp.c_str(), "wb");
++	if (!f) return;
++	for (auto &kv : t) fprintf(f, "%s\t%s\n", kv.first.c_str(), kv.second.c_str());
++	fclose(f);
++	rename(tmp.c_str(), (dir + TAGS).c_str());
++}
++
++BsxProgramGet::BsxProgramGet(const std::string &host, uint16_t port, const std::string &key, const std::string &id,
++                             const std::string &games)
++	: host_(host), key_(key), id_(id), games_(games), port_(port)
++{
++	thread_ = std::thread([this] { run(); });
++}
++
++BsxProgramGet::~BsxProgramGet()
++{
++	stop_ = true;
++	if (thread_.joinable()) thread_.join();
++}
++
++std::string BsxProgramGet::message() { std::lock_guard<std::mutex> g(mu_); return message_; }
++std::string BsxProgramGet::title() { std::lock_guard<std::mutex> g(mu_); return title_; }
++std::string BsxProgramGet::game_path() { std::lock_guard<std::mutex> g(mu_); return game_; }
++
++void BsxProgramGet::fail(const std::string &why)
++{
++	{
++		std::lock_guard<std::mutex> g(mu_);
++		message_ = why;
++	}
++	state_ = FAILED;
++}
++
++void BsxProgramGet::run()
++{
++	auto stop = [this] { return stop_.load(); };
++	std::string q = "key=" + http_url_enc(key_) + "&id=" + http_url_enc(id_), body;
++	int code = http_request(host_, port_, "GET", "/bsx/program?" + q, "", nullptr, &body, 1 << 16, stop);
++	if (stop_) return fail("Stopped.");
++	if (code == 403 && body.find("off the air") != std::string::npos)
++	{
++		// "off the air: on Sun 18:00"
++		size_t on = body.find(": on ");
++		std::string when = on == std::string::npos ? "" : body.substr(on + 2, 40);
++		while (!when.empty() && (when.back() == '\n' || when.back() == '\r')) when.pop_back();
++		return fail("That program is off the air now" + (when.empty() ? std::string(".") : ":\n" + when + "."));
++	}
++	if (code == 403 || code == 429) return fail("The server says no:\nkey= in netplay.ini?");
++	if (code == 404) return fail("That program is not\non the server any more.");
++	BsxProgramManifest m;
++	if (code != 200) return fail("No answer from the server.");
++	if (!bsx_program_manifest(body, &m)) return fail("The server's list of\nfiles is not one I read.");
++	std::string dir = games_ + "/Programs";
++	mkdir(dir.c_str(), 0755);
++	dir += "/" + bsx_program_folder(m.title.empty() ? m.files[0].name : m.title);
++	mkdir(dir.c_str(), 0755);
++	struct stat st;
++	if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail("Cannot make the folder\nfor it on the SD card.");
++	{
++		std::lock_guard<std::mutex> g(mu_);
++		title_ = m.title;
++	}
++	std::map<std::string, std::string> tags = read_tags(dir);
++	uint64_t total = 0, have;
++	std::vector<bool> keep(m.files.size());
++	for (size_t i = 0; i < m.files.size(); i++)
++	{
++		const BsxProgramFile &f = m.files[i];
++		total += f.size;
++		keep[i] = tags[f.name] == f.tag && file_size(dir + "/" + f.name, &have) && have == f.size;
++		if (keep[i]) done_ += f.size;
++	}
++	total_ = total;
++	for (size_t i = 0; i < m.files.size(); i++)
++	{
++		if (keep[i]) continue;
++		const BsxProgramFile &f = m.files[i];
++		std::string path = dir + "/" + f.name, part = path + ".part";
++		uint64_t from = 0;
++		if (tags[f.name + ".part"] == f.tag && file_size(part, &have) && have <= f.size) from = have;
++		tags.erase(f.name);
++		tags[f.name + ".part"] = f.tag;
++		write_tags(dir, tags);
++		uint64_t got = from;
++		done_ += from;
++		if (from < f.size || f.size == 0)
++		{
++			FILE *o = fopen(part.c_str(), from ? "ab" : "wb");
++			if (!o) return fail("Cannot write " + f.name + "\non the SD card.");
++			bool first = true, bad = false;
++			std::string head, extra = from ? "Range: bytes=" + std::to_string((unsigned long long)from) + "-\r\n" : "";
++			int c = http_stream(host_, port_, "/bsx/program/file?" + q + "&name=" + http_url_enc(f.name),
++				[&](const char *d, size_t n) {
++					if (first)
++					{
++						first = false;
++						int sc = 0;
++						if (from && sscanf(head.c_str(), "HTTP/1.%*d %d", &sc) == 1 && sc == 200)
++						{
++							// the server sent it whole: start the file over
++							fclose(o);
++							o = fopen(part.c_str(), "wb");
++							if (!o) { bad = true; return false; }
++							done_ -= got;
++							got = 0;
++						}
++					}
++					if (got + n > f.size || fwrite(d, 1, n, o) != n) { bad = true; return false; }
++					got += n;
++					done_ += n;
++					return !stop_.load();
++				}, stop, &head, extra);
++			if (o) fclose(o);
++			if (stop_) return fail("Stopped.");
++			if (bad || (c != 200 && c != 206) || got != f.size)
++				return fail("Getting " + f.name.substr(0, 40) + "\nstopped: pick it again\nto go on.");
++			fetched_++;
++			if (from) resumed_++;
++		}
++		if (rename(part.c_str(), path.c_str()) != 0) return fail("Cannot write " + f.name + "\non the SD card.");
++		tags.erase(f.name + ".part");
++		tags[f.name] = f.tag;
++		write_tags(dir, tags);
++	}
++	{
++		std::lock_guard<std::mutex> g(mu_);
++		game_ = dir + "/" + m.files[0].name;
++	}
++	state_ = DONE;
++}
+diff --git a/support/snes/bsx_program.h b/support/snes/bsx_program.h
+new file mode 100644
+index 0000000..f63933d
+--- /dev/null
++++ b/support/snes/bsx_program.h
+@@ -0,0 +1,64 @@
++// The broadcast list's programs (SPEC.md 16.8): a program picked in the BS-X
++// town ("play SNES <id>" in the matchmaker's index) is fetched from the
++// server into <the SNES games folder>/Programs/<title>/ on a thread of its
++// own, then the main thread loads its game: the core finds the .msu and the
++// tracks next to it, and a .bs the BIOS in the games folder.
++//
++// Each file is kept with the server's tag in .netplay-tags in the folder, so
++// a program is fetched once and only a changed file again; a cut download
++// goes on from where it stopped (<name>.part, HTTP Range). The thread touches
++// only its socket, the folder and this object's state.
++#ifndef BSX_PROGRAM_H
++#define BSX_PROGRAM_H
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct BsxProgramFile { std::string name, tag; uint64_t size; };
++struct BsxProgramManifest { std::string title; std::vector<BsxProgramFile> files; };
++
++// bsx_program_manifest: the server's manifest ("NPP1", "title\t<title>", then
++// "file\t<name>\t<size>\t<tag>" per file). False when it is not one: the
++// first file not a .bs, .sfc or .smc, another not a .msu or .pcm, a name that
++// is not a plain file name (no path, nothing hidden, at most 120 characters),
++// a tag not of letters, digits and "-", more than 256 files.
++bool bsx_program_manifest(const std::string &text, BsxProgramManifest *out);
++
++// bsx_program_folder: a title as a folder name: no characters FAT refuses or
++// control characters, no dots or spaces at the end, at most 60; "Program"
++// when nothing is left.
++std::string bsx_program_folder(const std::string &title);
++
++class BsxProgramGet {
++public:
++	enum State { RUNNING, DONE, FAILED };
++	// games: the SNES games folder (its full path); id: the program's id.
++	BsxProgramGet(const std::string &host, uint16_t port, const std::string &key, const std::string &id,
++	              const std::string &games);
++	~BsxProgramGet();                // stops and joins the thread (a .part stays for next time)
++	State state() const { return state_; }
++	std::string message();           // why it FAILED
++	std::string title();             // from the manifest ("" before it)
++	std::string game_path();         // the game file's full path, when DONE
++	uint64_t done() const { return done_; }    // bytes in place (kept ones count)
++	uint64_t total() const { return total_; }  // all the program's bytes
++	unsigned fetched() const { return fetched_; }  // files fetched from the server (tests)
++	unsigned resumed() const { return resumed_; }  // of them, fetched on from a .part (tests)
++private:
++	void run();
++	void fail(const std::string &why);
++	std::string host_, key_, id_, games_;
++	uint16_t port_;
++	std::atomic<State> state_{RUNNING};
++	std::atomic<bool> stop_{false};
++	std::atomic<uint64_t> done_{0}, total_{0};
++	std::atomic<unsigned> fetched_{0}, resumed_{0};
++	std::mutex mu_;
++	std::string message_, title_, game_;
++	std::thread thread_;
++};
++
++#endif
+-- 
+2.43.0
+

@@ -1,8 +1,8 @@
 From 4d41cbb22260820a0e94abce7757cf17e92c6903 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Tue, 3 Nov 2026 19:32:54 +0100
-Subject: [PATCH] Lockstep netplay for SNES: frozen clock, mailbox channel,
- netplay module
+Subject: [PATCH 02/14] Lockstep netplay for SNES: frozen clock, mailbox
+ channel, netplay module
 
 clk_emu is clk_sys through cyclonev_clkena; main, the joypad ports, the
 block RAMs and the registers between them run on it, so netplay freezes

@@ -1,7 +1,7 @@
 From 88cf8ea2cfa48043984748f8be24710cdafce9bd Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sun, 1 Nov 2026 03:09:01 +0100
-Subject: [PATCH 11/42] netplay: netplay-server support (rooms + relay, games
+Subject: [PATCH 011/106] netplay: netplay-server support (rooms + relay, games
  in a RAM folder, catalog)
 
 With server=, room= and key= in netplay.ini, host and join send only to a

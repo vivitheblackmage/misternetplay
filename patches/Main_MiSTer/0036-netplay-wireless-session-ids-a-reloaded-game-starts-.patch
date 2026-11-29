@@ -1,7 +1,7 @@
 From d5cb03552f6a8bac5d2b584bb48c1dfb079206e6 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Wed, 11 Nov 2026 20:12:01 +0100
-Subject: [PATCH 36/42] netplay: wireless session ids: a reloaded game starts
+Subject: [PATCH 036/106] netplay: wireless session ids: a reloaded game starts
  the link over; slow resends when stalled
 ---
  support/netplay/netplay.cpp            | 20 +++++--

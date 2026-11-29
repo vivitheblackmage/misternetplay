@@ -1,0 +1,507 @@
+From 3c47737ec4960501905ec07c937e1c5f61e1a51b Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 05:51:20 +0100
+Subject: [PATCH 089/106] BS-X radio: the music player's channel $3F50, made by
+ Main
+
+The position on the station's clock is the stream's X-Radio-At plus the
+samples the core has taken since; after a dropped stream the clock before
+it holds while its samples still play. The radio's thread asks
+/bsx/radio/at for the song there. The levels are an FFT of the last 1024
+samples the core took (Hann window), 16 bands from 40 Hz to 16 kHz.
+
+BsxRadio::packet makes $3F50 (94 bytes, "NPRP", no packet header), and the
+BS-X feed answers it when the player program reads it. http_stream hands
+the answer's header lines on. The server's times are taken only below
+2^50 ms, and the position is counted signed.
+
+test_bsx_radio: the clock, the song (UTF-8 to Latin-1), 440 and 660 Hz in
+their bands, the packet, a clock out of range, two streams in a row.
+---
+ support/netplay/http_req.cpp            |   3 +-
+ support/netplay/http_req.h              |   4 +-
+ support/netplay/test/test_bsx_radio.cpp |  66 ++++++-
+ support/snes/bsx.cpp                    |   9 +
+ support/snes/bsx_radio.cpp              | 221 +++++++++++++++++++++++-
+ support/snes/bsx_radio.h                |  43 +++++
+ 6 files changed, 339 insertions(+), 7 deletions(-)
+
+diff --git a/support/netplay/http_req.cpp b/support/netplay/http_req.cpp
+index 3735469..ad70e71 100644
+--- a/support/netplay/http_req.cpp
++++ b/support/netplay/http_req.cpp
+@@ -546,7 +546,7 @@ int http_request(const std::string &host, uint16_t port, const char *method, con
+ 
+ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+                 const std::function<bool(const char *, size_t)> &on_data,
+-                const std::function<bool()> &stop)
++                const std::function<bool()> &stop, std::string *head_out)
+ {
+ 	Link l;
+ 	l.wait_ms = 10000;
+@@ -571,6 +571,7 @@ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+ 			}
+ 			if (sscanf(head.c_str(), "HTTP/1.%*d %d", &code) != 1) { code = -1; break; }
+ 			if (code != 200) break;
++			if (head_out) *head_out = head.substr(0, hdr);
+ 			l.deadline = 0;
+ 			if (head.size() > hdr + 4 && !on_data(head.data() + hdr + 4, head.size() - hdr - 4)) break;
+ 			head.clear();
+diff --git a/support/netplay/http_req.h b/support/netplay/http_req.h
+index cdf9510..a7d33a8 100644
+--- a/support/netplay/http_req.h
++++ b/support/netplay/http_req.h
+@@ -30,9 +30,11 @@ std::string http_url_enc(const std::string &in);
+ // A GET whose answer goes on (the radio): the body to on_data as it comes,
+ // until the server closes, on_data returns false or stop() says so. The
+ // status code, or -1 when the server did not answer.
++// head: the answer's header lines, filled before the first on_data (the
++// radio's clock, X-Radio-At).
+ int http_stream(const std::string &host, uint16_t port, const std::string &path,
+                 const std::function<bool(const char *, size_t)> &on_data,
+-                const std::function<bool()> &stop);
++                const std::function<bool()> &stop, std::string *head = nullptr);
+ 
+ // http_tls_setup: where the fingerprints are kept (Main: netplay/servers.txt;
+ // "": in memory only), and netplay.ini's server_pin= for its server (64 hex
+diff --git a/support/netplay/test/test_bsx_radio.cpp b/support/netplay/test/test_bsx_radio.cpp
+index 801e57e..26def28 100644
+--- a/support/netplay/test/test_bsx_radio.cpp
++++ b/support/netplay/test/test_bsx_radio.cpp
+@@ -122,9 +122,16 @@ static void serve(int ls, const std::string &mp3)
+ 		std::string line(req, strcspn(req, "\r"));
+ 		last_path = line;
+ 		requests++;
+-		if (line.find("GET /bsx/radio?key=k&st=1 HTTP/1.0") == 0)
++		if (line.find("GET /bsx/radio/at?key=k&st=1&t=") == 0)
+ 		{
+-			std::string h = "HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n";
++			// the song began a second before the stream's first frame
++			std::string b = "NPRS1\tabcdef0123456789.mp3\t1794999999000\t3030\tS\xc3\xa5ngen\tTest Band\t-\n";
++			std::string h = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n" + b;
++			send(c, h.data(), h.size(), MSG_NOSIGNAL);
++		}
++		else if (line.find("GET /bsx/radio?key=k&st=1 HTTP/1.0") == 0)
++		{
++			std::string h = "HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nX-Radio-At: 1795000000000\r\n\r\n";
+ 			send(c, h.data(), h.size(), MSG_NOSIGNAL);
+ 			for (size_t i = 0; i < mp3.size(); i += 4096)
+ 			{
+@@ -182,10 +189,65 @@ static void test_stream()
+ 	r.stop();
+ }
+ 
++// The music player (ROADMAP 6K I9): where the music the core takes is on the
++// station's clock (X-Radio-At and the samples taken since), the song there
++// (/bsx/radio/at), 16 bands of its sound, and $3F50's packet.
++static void test_player()
++{
++	BsxRadio r("127.0.0.1", 47873, "k");
++	BsxRadio::Now n;
++	r.now(&n);
++	CHECK(n.state == 0, "off before a station: %d", n.state);
++	r.tune(1);
++	auto t0 = std::chrono::steady_clock::now();
++	while (r.buffered() < 44100 * 2 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
++		std::this_thread::sleep_for(std::chrono::milliseconds(20));
++	// a second taken by the core (the first sector has the header)
++	uint8_t s[1024];
++	r.sector(s);
++	for (int i = 0; i < 171; i++) r.sector(s);       // 254 + 171 * 256 = 44030 samples
++	for (int i = 0; i < 60 && n.title.empty(); i++)
++	{
++		r.now(&n);
++		std::this_thread::sleep_for(std::chrono::milliseconds(50));
++	}
++	CHECK(n.state == 2 && n.title == "S\xc3\xa5ngen" && n.artist == "Test Band" && n.len_ms == 3030 && !n.rows, "the song: %d %s %u", n.state, n.title.c_str(), n.len_ms);
++	CHECK(n.pos_ms >= 1990 && n.pos_ms <= 2010, "where in it: %u ms (1000 before the stream, 998 taken)", n.pos_ms);
++	// the sound: 440 Hz left and 660 Hz right, in the bands around them
++	CHECK(n.levels[6] > 16 && n.levels[7] > 16 && n.levels[14] < 8, "bands 6 %u, 7 %u, 14 %u", n.levels[6], n.levels[7], n.levels[14]);
++	uint16_t serial = n.serial;
++	// the packet (raw, as a fast channel's file): "NPRP", the station, the
++	// state, the song's number, where and how long, 16 levels, Latin-1 text
++	std::vector<uint8_t> p = BsxRadio::packet(1, n);
++	uint32_t sin = (uint32_t)(p.size() >= 94 ? p[90] | p[91] << 8 : 0), slen = (uint32_t)(p.size() >= 94 ? p[92] | p[93] << 8 : 0);
++	CHECK(p.size() == 94 && sin == n.pos_ms / 1000 && slen == 3, "the packet: %zu bytes, %u s of %u", p.size(), sin, slen);
++	const uint8_t *d = p.data();
++	uint32_t pos = d[8] | d[9] << 8 | d[10] << 16 | (uint32_t)d[11] << 24, len = d[12] | d[13] << 8;
++	CHECK(!memcmp(d, "NPRP", 4) && d[4] == 1 && d[5] == 2 && (d[6] | d[7] << 8) == serial && pos == n.pos_ms && len == 3030 &&
++	      !memcmp(d + 18, n.levels, 16) && !memcmp(d + 34, "S\xe5ngen ", 7) && d[34 + 27] == ' ' && !memcmp(d + 62, "Test Band", 9),
++	      "the packet's fields");
++	// the server's numbers are not trusted: a clock out of range is not taken;
++	// two streams in a row, before the core played the first one's samples,
++	// keep the clock on the one before (the count does not wrap around)
++	long long c0 = n.clock_ms;
++	CHECK(c0 >= 1795000000990LL && c0 <= 1795000001010LL, "the clock: %lld", c0);
++	r.heard_head("HTTP/1.0 200 OK\r\nX-Radio-At: 99999999999999999\r\n");
++	r.now(&n);
++	CHECK(n.clock_ms == c0, "a clock out of range: %lld, was %lld", n.clock_ms, c0);
++	r.heard_head("HTTP/1.0 200 OK\r\nX-Radio-At: 1795000100000\r\n");
++	r.heard_head("HTTP/1.0 200 OK\r\nX-Radio-At: 1795000200000\r\n");
++	r.now(&n);
++	CHECK(n.clock_ms > 1795000090000LL && n.clock_ms < 1795000100000LL, "two streams in a row: %lld", n.clock_ms);
++	r.stop();
++	r.now(&n);
++	CHECK(n.state == 0, "off after stop");
++}
++
+ int main()
+ {
+ 	test_decode();
+ 	test_stream();
++	test_player();
+ 	printf("%s test_bsx_radio: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
+ 	return failed ? 1 : 0;
+ }
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index e7b5def..33df2f9 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -273,6 +273,15 @@ void snes_bsx_poll()
+ 		delete feed;
+ 		BsxNet *n = net;
+ 		feed = new BsxFeed([n](uint16_t lci, int i, std::vector<uint8_t> &out) {
++			// the music player's channel $3F50 (ROADMAP 6K I9): Main's own, the
++			// radio's place, song and sound now, made each time it is read
++			if (lci == 0x3F50) {
++				if (i || !radio) return false;
++				BsxRadio::Now now;
++				radio->now(&now);
++				out = BsxRadio::packet(radio->station(), now);
++				return true;
++			}
+ 			if (n->file(lci, i, out)) {
+ 				if (lci == 0x0123 && i == 0 && radio_quiet) quiet_town(out);
+ 				return true;
+diff --git a/support/snes/bsx_radio.cpp b/support/snes/bsx_radio.cpp
+index 8135886..35bdad1 100644
+--- a/support/snes/bsx_radio.cpp
++++ b/support/snes/bsx_radio.cpp
+@@ -2,8 +2,11 @@
+ #include "bsx_radio.h"
+ 
+ #include <chrono>
++#include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <strings.h>
+ 
+ #include "../netplay/http_req.h"
+ 
+@@ -41,7 +44,17 @@ void BsxRadio::tune(int station)
+ 	{
+ 		std::lock_guard<std::mutex> g(m);
+ 		rd = wr = fill = 0;
++		base_now = base_before = Base { 0, 0 };
++		written = taken = 0;
+ 	}
++	{
++		std::lock_guard<std::mutex> g(song_m);
++		song = Song();
++		serial++;
++	}
++	want_at = 0;
++	asked = 0;
++	memset(hist, 0, sizeof(hist));
+ 	in.clear();
+ 	synced = false;
+ 	drmp3dec_init((drmp3dec *)dec);
+@@ -90,7 +103,10 @@ void BsxRadio::sector(uint8_t out[1024])
+ 			out[at++] = l & 0xFF; out[at++] = (l >> 8) & 0xFF;
+ 			out[at++] = r & 0xFF; out[at++] = (r >> 8) & 0xFF;
+ 			rd = (rd + 1) % RING;
++			hist[hist_at] = (int16_t)((l + r) / 2);
++			hist_at = (hist_at + 1) % (sizeof(hist) / sizeof(hist[0]));
+ 		}
++		taken += got;
+ 	}
+ 	if (got < want)
+ 	{
+@@ -113,6 +129,7 @@ void BsxRadio::put(int16_t l, int16_t r)
+ 				ring[wr * 2 + 1] = r;
+ 				wr = (wr + 1) % RING;
+ 				fill++;
++				written++;
+ 				return;
+ 			}
+ 		}
+@@ -196,13 +213,211 @@ void BsxRadio::run(int station)
+ 	std::string path = "/bsx/radio?key=" + http_url_enc(key) + "&st=" + std::to_string(station);
+ 	while (!quit)
+ 	{
+-		int code = http_stream(host, port, path, [this](const char *d, size_t n) {
++		std::string head;
++		bool heard = false;
++		int code = http_stream(host, port, path, [&](const char *d, size_t n) {
++			if (!heard) { heard = true; heard_head(head); }
+ 			feed(d, n);
++			if (long long t = want_at.exchange(0)) ask_song(station, t);
+ 			return !quit.load();
+-		}, [this] { return quit.load(); });
++		}, [this] { return quit.load(); }, &head);
+ 		if (quit) break;
+ 		finish();
+ 		printf("BS-X radio: station %d %s, again in 3 s\n", station, code < 0 ? "not answering" : code == 200 ? "ended" : "refused");
+-		for (int i = 0; i < 30 && !quit; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		for (int i = 0; i < 30 && !quit; i++)
++		{
++			if (long long t = want_at.exchange(0)) ask_song(station, t);
++			std::this_thread::sleep_for(std::chrono::milliseconds(100));
++		}
++	}
++}
++
++// the server's times (unix ms) at most: about 35000 years, so that sums stay
++// far from overflowing
++static const long long CLOCK_MAX = 1LL << 50;
++
++void BsxRadio::heard_head(const std::string &head)
++{
++	// "X-Radio-At: <unix ms>" (any case); a server without it: no clock
++	long long at = 0;
++	for (size_t p = 0; p < head.size(); )
++	{
++		size_t e = head.find("\r\n", p);
++		std::string l = head.substr(p, e == std::string::npos ? std::string::npos : e - p);
++		p = e == std::string::npos ? head.size() : e + 2;
++		if (l.size() > 11 && !strncasecmp(l.c_str(), "X-Radio-At:", 11)) at = strtoll(l.c_str() + 11, nullptr, 10);
++	}
++	if (at <= 0 || at > CLOCK_MAX) return;
++	std::lock_guard<std::mutex> g(m);
++	base_before = base_now;
++	base_now = Base { at, written };
++}
++
++// a field of the at line: printable, at most n bytes
++static std::string field_ok(const std::string &s, size_t n)
++{
++	std::string out;
++	for (unsigned char c : s) if (c >= 0x20 && c != 0x7F && out.size() < n) out += (char)c;
++	return out;
++}
++
++void BsxRadio::ask_song(int station, long long t)
++{
++	std::string body;
++	int code = http_request(host, port, "GET", "/bsx/radio/at?key=" + http_url_enc(key) + "&st=" + std::to_string(station) +
++	                        "&t=" + std::to_string(t), "", nullptr, &body, 2048, [this] { return quit.load(); });
++	if (code != 200) return;
++	std::string f[8];
++	int k = 0;
++	for (char c : body)
++	{
++		if (c == '\n' || c == '\r') break;
++		if (c == '\t') { if (++k >= 8) break; }
++		else if (f[k].size() < 200) f[k] += c;
++	}
++	if (k != 6 || f[0] != "NPRS1") return;
++	Song s;
++	s.file = field_ok(f[1], 40);
++	s.start = strtoll(f[2].c_str(), nullptr, 10);
++	s.len = strtoll(f[3].c_str(), nullptr, 10);
++	s.title = field_ok(f[4], 120);
++	s.artist = field_ok(f[5], 120);
++	s.rows = f[6] == "rows";
++	if (s.start <= 0 || s.start > CLOCK_MAX || s.len <= 0 || s.len > 24LL * 3600 * 1000) return;
++	std::lock_guard<std::mutex> g(song_m);
++	if (s.file != song.file || s.start != song.start) serial++;
++	song = s;
++}
++
++// fft: in place, n a power of two (radix 2)
++static void fft(double *re, double *im, size_t n)
++{
++	for (size_t i = 1, j = 0; i < n; i++)
++	{
++		size_t bit = n >> 1;
++		for (; j & bit; bit >>= 1) j ^= bit;
++		j ^= bit;
++		if (i < j) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
++	}
++	for (size_t len = 2; len <= n; len <<= 1)
++	{
++		double a = -2.0 * M_PI / len, wr = cos(a), wi = sin(a);
++		for (size_t i = 0; i < n; i += len)
++		{
++			double cr = 1, ci = 0;
++			for (size_t k = 0; k < len / 2; k++)
++			{
++				size_t p = i + k, q = i + k + len / 2;
++				double tr = re[q] * cr - im[q] * ci, ti = re[q] * ci + im[q] * cr;
++				re[q] = re[p] - tr; im[q] = im[p] - ti;
++				re[p] += tr; im[p] += ti;
++				double nr = cr * wr - ci * wi;
++				ci = cr * wi + ci * wr;
++				cr = nr;
++			}
++		}
++	}
++}
++
++void BsxRadio::now(Now *out)
++{
++	*out = Now();
++	if (!st) return;
++	long long pos = 0;
++	{
++		std::lock_guard<std::mutex> g(m);
++		const Base &b = taken >= base_now.first || !base_before.at_ms ? base_now : base_before;
++		if (!b.at_ms) { out->state = 1; return; }
++		// signed: the base before can begin after the samples taken when two
++		// streams came before the core played the first one's
++		pos = b.at_ms + ((long long)taken - (long long)b.first) * 1000 / RATE;
++	}
++	out->state = 2;
++	out->clock_ms = pos;
++	{
++		std::lock_guard<std::mutex> g(song_m);
++		bool in_song = song.len && pos >= song.start && pos < song.start + song.len;
++		if (in_song)
++		{
++			out->pos_ms = (uint32_t)(pos - song.start);
++			out->len_ms = (uint32_t)song.len;
++			out->title = song.title;
++			out->artist = song.artist;
++			out->file = song.file;
++			out->rows = song.rows;
++		}
++		out->serial = serial;
++		// another song (or none yet): asked for, at most once a second
++		if (!in_song && ms_now() - asked >= 1000)
++		{
++			asked = ms_now();
++			want_at = pos;
++		}
++	}
++	// 16 bands of the last 1024 samples the core took: an FFT (Hann window),
++	// each band the strongest of its bins, the bands' edges apart by the same
++	// ratio from 40 Hz to 16 kHz; 0-32 for -54..0 dB
++	const size_t N = 1024, H = sizeof(hist) / sizeof(hist[0]);
++	static double re[1024], im[1024];
++	for (size_t i = 0; i < N; i++)
++	{
++		double w = 0.5 - 0.5 * cos(2.0 * M_PI * i / (N - 1));
++		re[i] = w * hist[(hist_at + H - N + i) % H] / 32768.0;
++		im[i] = 0;
++	}
++	fft(re, im, N);
++	for (int b = 0; b < 16; b++)
++	{
++		double lo = 40.0 * pow(400.0, b / 16.0), hi = 40.0 * pow(400.0, (b + 1) / 16.0);
++		size_t k0 = (size_t)(lo * N / RATE), k1 = (size_t)(hi * N / RATE);
++		if (k1 <= k0) k1 = k0 + 1;
++		if (k1 > N / 2) k1 = N / 2;
++		double best = 0;
++		for (size_t k = k0; k < k1; k++)
++		{
++			double m = sqrt(re[k] * re[k] + im[k] * im[k]) * 4.0 / N;   // (Hann's gain 1/2, one side)
++			if (m > best) best = m;
++		}
++		double db = best > 0 ? 20.0 * log10(best) : -100.0;
++		int v = (int)((db + 54.0) * 32.0 / 54.0);
++		out->levels[b] = (uint8_t)(v < 0 ? 0 : v > 32 ? 32 : v);
++	}
++}
++
++// Latin-1 for the viewer's font: UTF-8's two-byte letters (C2/C3), ASCII, else '?'
++static void put_text(std::vector<uint8_t> &out, const std::string &s, size_t n)
++{
++	size_t k = 0;
++	for (size_t i = 0; i < s.size() && k < n; i++, k++)
++	{
++		unsigned char c = (unsigned char)s[i];
++		if (c < 0x80) out.push_back(c >= 0x20 && c != 0x7F ? c : ' ');
++		else if ((c == 0xC2 || c == 0xC3) && i + 1 < s.size()) { out.push_back((uint8_t)(((c & 3) << 6) | (s[i + 1] & 0x3F))); i++; }
++		else
++		{
++			out.push_back('?');
++			while (i + 1 < s.size() && ((unsigned char)s[i + 1] & 0xC0) == 0x80) i++;
++		}
++	}
++	for (; k < n; k++) out.push_back(' ');
++}
++
++std::vector<uint8_t> BsxRadio::packet(int station, const Now &n)
++{
++	std::vector<uint8_t> d { 'N', 'P', 'R', 'P', (uint8_t)station, (uint8_t)n.state,
++	                         (uint8_t)(n.serial & 0xFF), (uint8_t)(n.serial >> 8) };
++	for (uint32_t v : { n.pos_ms, n.len_ms })
++		for (int i = 0; i < 4; i++) d.push_back((uint8_t)(v >> (8 * i)));
++	d.push_back(n.rows ? 1 : 0);
++	d.push_back(0);
++	d.insert(d.end(), n.levels, n.levels + 16);
++	put_text(d, n.title, 28);
++	put_text(d, n.artist, 28);
++	for (uint32_t v : { n.pos_ms / 1000, n.len_ms / 1000 })
++	{
++		uint32_t s = v > 65535 ? 65535 : v;
++		d.push_back((uint8_t)s);
++		d.push_back((uint8_t)(s >> 8));
+ 	}
++	return d;
+ }
+diff --git a/support/snes/bsx_radio.h b/support/snes/bsx_radio.h
+index 2eb3aa1..f3209e1 100644
+--- a/support/snes/bsx_radio.h
++++ b/support/snes/bsx_radio.h
+@@ -38,6 +38,33 @@ public:
+ 	void feed(const char *data, size_t n);
+ 	void finish();                                 // the stream ended: the rest of it
+ 
++	// The music player (ROADMAP 6K I9, research/musikspelaren.md): where the
++	// music the core plays is on the station's clock (the stream's
++	// X-Radio-At, then the samples the core has taken since), the song there
++	// (the thread asks /bsx/radio/at), and 16 bands of the sound the core
++	// took last. Main thread.
++	struct Now
++	{
++		int         state = 0;       // 0 off, 1 tuning (no clock yet), 2 playing
++		uint32_t    pos_ms = 0, len_ms = 0;
++		uint16_t    serial = 0;      // another song: another number
++		bool        rows = false;    // the server has the song's tracker rows
++		std::string title, artist, file;
++		uint8_t     levels[16] = {}; // 0-32, low to high
++		long long   clock_ms = 0;    // the station's clock where the core plays (unix ms; 0 without one)
++	};
++	void now(Now *out);
++	// the stream's answer's header lines (the thread; the tests)
++	void heard_head(const std::string &head);
++	// $3F50, Main's channel for the player: "NPRP", the station, the state,
++	// the song's number (LE 16), where in it and its length (ms, LE 32), flags
++	// (1: rows), 1 byte, the 16 levels, the title and the artist (28
++	// characters each: Latin-1 as the viewer's font, spaces after), then the
++	// seconds into the song and its length (LE 16, for the program's clock:
++	// the 65816 does not divide); 94 bytes, as the program reads them (a fast
++	// channel's file: no packet header, as the server's $3F42)
++	static std::vector<uint8_t> packet(int station, const Now &n);
++
+ private:
+ 	void run(int station);
+ 	void decode(size_t keep);
+@@ -57,6 +84,22 @@ private:
+ 	std::vector<int16_t> ring;                     // stereo frames
+ 	size_t rd = 0, wr = 0, fill = 0;
+ 
++	// the music player's clock: the stream's (X-Radio-At, unix ms) from the
++	// sample written when it began, and the one before while its samples play
++	struct Base { long long at_ms; uint64_t first; };
++	Base base_now { 0, 0 }, base_before { 0, 0 };  // (m)
++	uint64_t written = 0, taken = 0;               // samples into and out of the ring (m)
++	int16_t hist[2048] = {};                       // the sound the core took last, mono (main thread)
++	size_t hist_at = 0;
++	// the song: the thread asks for the one at want_at (unix ms)
++	struct Song { std::string file, title, artist; long long start = 0, len = 0; bool rows = false; };
++	mutable std::mutex song_m;
++	Song song;                                     // (song_m)
++	uint16_t serial = 0;                           // (song_m)
++	std::atomic<long long> want_at { 0 };
++	long long asked = 0;                           // main thread: when it last asked
++	void ask_song(int station, long long t);       // the thread
++
+ 	// the decoder (the thread's)
+ 	std::vector<uint8_t> in;                       // MP3 bytes not decoded yet
+ 	bool synced = false;
+-- 
+2.43.0
+

@@ -1,0 +1,21 @@
+From f88e275b328731b4391a2831b7e017c8c9fc1e25 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 16:18:45 +0100
+Subject: [PATCH 058/106] test_bsx_net: SPEC 16.7
+---
+ support/netplay/test/test_bsx_net.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 32c2597..4ab8ecc 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -1,4 +1,4 @@
+-// T3x (SPEC 16.6): Main's fetch of the server's Satellaview broadcast
++// T3x (SPEC 16.7): Main's fetch of the server's Satellaview broadcast
+ // (support/snes/bsx_net.cpp). bsx_parse against good and broken bodies; with
+ // NP_BSX_SERVER (a netplay-server binary) also against the real server: the
+ // files Main holds are the ones the server exports (-export-bsx), an unchanged
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From af422eeb91c06347647887d0435c43dafea5a55c Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sun, 1 Nov 2026 12:29:38 +0100
-Subject: [PATCH 12/42] netplay: lobby with rooms and player names, direct
+Subject: [PATCH 012/106] netplay: lobby with rooms and player names, direct
  connection with relay fallback
 
 With server= in netplay.ini, Host opens a room on the netplay-server and the

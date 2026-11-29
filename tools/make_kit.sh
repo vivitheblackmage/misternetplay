@@ -6,7 +6,12 @@
 #   tools/make_kit.sh [host-address]
 #   tools/make_kit.sh --server host[:port] --key KEY [--name NAME]
 #   tools/make_kit.sh --keep-ini
+#   tools/make_kit.sh --keep-ini --updates owner/repo
 #
+# --updates: the kit gets downloader_misternetplay.ini for the root of the SD
+# card, so update_all and downloader take netplay's files from that GitHub
+# repository's latest release (its netplay_db.json.zip, made by
+# tools/make_update_assets.py; SPEC.md 1.2). Only releases have it.
 # --keep-ini: the settings go in as netplay.ini.example, so a friend's own
 # netplay.ini (with server= and key=) stays when the kit is unzipped over it.
 # The arcade core (jtcores/release/mister/jtbubl.rbf, tools/jt_build.sh) goes in
@@ -18,14 +23,18 @@
 # friend's player name.
 set -euo pipefail
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
-peer="" server="" key="" name="" ini=netplay.ini
+here="$(cd "$(dirname "$0")/.." && pwd)"   # this tree: the scripts, the MRAs, the texts
+# the builds (cores, Main, NetPong, dist/): this tree's, or NP_BUILDS's (a
+# worktree that has the scripts but not the cores)
+root="${NP_BUILDS:-$here}"
+peer="" server="" key="" name="" ini=netplay.ini updates=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep-ini) ini=netplay.ini.example; shift ;;
     --server) server="$2"; shift 2 ;;
     --key)    key="$2"; shift 2 ;;
     --name)   name="$2"; shift 2 ;;
+    --updates) updates="$2"; shift 2 ;;
     -*)       echo "unknown option $1"; exit 1 ;;
     *)        peer="$1"; shift ;;
   esac
@@ -44,32 +53,32 @@ for f in "$rbf" "$srbf" "$grbf" "$bin" "$rom"; do [ -f "$f" ] || { echo "missing
 dated() { echo "$1_$(date -r "$2" +%Y%m%d).rbf"; }
 
 rm -rf "$kit" "$root/dist/netplay-kit.zip"
-mkdir -p "$kit/_Netplay" "$kit/Scripts" "$kit/games/NES/NetPong" "$kit/games/GAMEBOY2P"
-cp "$rbf" "$kit/_Netplay/$(dated NES_netplay "$rbf")"
-cp "$srbf" "$kit/_Netplay/$(dated SNES_netplay "$srbf")"
-cp "$grbf" "$kit/_Netplay/$(dated GAMEBOY2P_netplay "$grbf")"
+mkdir -p "$kit/_Netplay/_Cores" "$kit/Scripts" "$kit/games/NES/NetPong" "$kit/games/GAMEBOY2P"
+cp "$rbf" "$kit/_Netplay/_Cores/$(dated NES_netplay "$rbf")"
+cp "$srbf" "$kit/_Netplay/_Cores/$(dated SNES_netplay "$srbf")"
+cp "$grbf" "$kit/_Netplay/_Cores/$(dated GAMEBOY2P_netplay "$grbf")"
 cp "$bin" "$kit/MiSTer_online"
-cp "$root"/tools/mister-scripts/netplay_on.sh "$root"/tools/mister-scripts/netplay_off.sh "$kit/Scripts/"
+cp "$here"/tools/mister-scripts/netplay_on.sh "$here"/tools/mister-scripts/netplay_off.sh "$kit/Scripts/"
 mkdir -p "$kit/Scripts/.config/netplay"
-cp "$root"/tools/mister-scripts/normal_main.py "$kit/Scripts/.config/netplay/"
+cp "$here"/tools/mister-scripts/normal_main.py "$kit/Scripts/.config/netplay/"
 cp "$rom" "$kit/games/NES/NetPong/NetPong.nes"
 chmod +x "$kit/MiSTer_online" "$kit"/Scripts/*.sh
 # GBA with the wireless adapter (SPEC.md 13), when it is built
 gbarbf="$root/GBA_MiSTer/output_files/GBA.rbf"
 if [ -f "$gbarbf" ]; then
-  cp "$gbarbf" "$kit/_Netplay/$(dated GBA_netplay "$gbarbf")"
+  cp "$gbarbf" "$kit/_Netplay/_Cores/$(dated GBA_netplay "$gbarbf")"
 fi
 # Neo Geo (SPEC.md 14), when it is built
 neorbf="$root/NeoGeo_MiSTer/output_files/NeoGeo.rbf"
 if [ -f "$neorbf" ]; then
-  cp "$neorbf" "$kit/_Netplay/$(dated NeoGeo_netplay "$neorbf")"
+  cp "$neorbf" "$kit/_Netplay/_Cores/$(dated NeoGeo_netplay "$neorbf")"
 fi
 # arcade (SPEC.md 12): next to Jotego's jtbubl.rbf, never over it
 arbf="$root/jtcores/release/mister/jtbubl.rbf"
 if [ -f "$arbf" ]; then
   mkdir -p "$kit/_Arcade/cores"
   cp "$arbf" "$kit/_Arcade/cores/$(dated jtbubl-netplay "$arbf")"
-  cp "$root"/tools/arcade/*.mra "$kit/_Arcade/"
+  cp "$here"/tools/arcade/*.mra "$kit/_Arcade/"
 fi
 
 # ao486 with the network card (SPEC.md 15), when it is built: next to the
@@ -81,9 +90,9 @@ aoimg="$root/dist/ao486-dos/NETPLAY.IMG"
 if [ -f "$aorbf" ]; then
   [ -f "$aoimg" ] || { echo "missing $aoimg: tools/ao486/dos/netplay/build.sh dist/ao486-dos"; exit 1; }
   mkdir -p "$kit/games/AO486"
-  cp "$aorbf" "$kit/_Netplay/$(dated ao486_netplay "$aorbf")"
+  cp "$aorbf" "$kit/_Netplay/_Cores/$(dated ao486_netplay "$aorbf")"
   cp "$aoimg" "$kit/games/AO486/NETPLAY.IMG"
-  cp "$root"/tools/mister-scripts/ao486_netplay_install.sh "$root"/tools/mister-scripts/ao486_netplay_uninstall.sh "$kit/Scripts/"
+  cp "$here"/tools/mister-scripts/ao486_netplay_install.sh "$here"/tools/mister-scripts/ao486_netplay_uninstall.sh "$kit/Scripts/"
   chmod +x "$kit"/Scripts/*.sh
 fi
 
@@ -101,24 +110,38 @@ server=$server          ; netplay-server host[:port]; when set, peer= is unused
 key=$key          ; server: the server's key
 name=$name          ; your name in the lobby (empty = MiSTer-xxxx)
 file=               ; record/replay: empty = one file per game
+member=on           ; server: play with this MiSTer's member card (off: without one)
+notify=on           ; main menu: a notice when a room opens (Netplay > Join switches it too)
+bsx=server          ; Satellaview: the server's BS-X town (sd: SatData on the SD card, off)
+bsx_keep=off        ; Satellaview: on keeps a downloaded program in games/SNES/Programs
 EOF
+
+if [ -n "$updates" ]; then
+  [[ "$updates" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "--updates owner/repo"; exit 1; }
+  # downloader reads every downloader_<id>.ini next to downloader.ini (its
+  # docs/drop-in-databases.md): the section is the database's db_id
+  printf '[misternetplay]\ndb_url = https://github.com/%s/releases/latest/download/netplay_db.json.zip\ndescription = MiSTer netplay: the netplay cores, MiSTer_online and the netplay scripts\n' "$updates" > "$kit/downloader_misternetplay.ini"
+fi
 
 cat > "$kit/README-netplay.txt" <<'EOF'
 NES, SNES, GAME BOY 2P, GBA, NEO GEO, ARCADE AND AO486 NETPLAY - GETTING STARTED
 
 1. Unzip everything into the root of the SD card (where the _Console folder is).
    None of your own files is overwritten: the netplay cores are in their own
-   folder, _Netplay (NES_netplay, SNES_netplay, GAMEBOY2P_netplay, GBA_netplay,
-   NeoGeo_netplay and ao486_netplay, each with its build date, as
-   NES_netplay_20261118.rbf), shown as "Netplay" in the MiSTer's main menu;
-   the binary is MiSTer_online,
+   folder, _Netplay/_Cores (NES_netplay, SNES_netplay, GAMEBOY2P_netplay,
+   GBA_netplay, NeoGeo_netplay and ao486_netplay, each with its build date, as
+   NES_netplay_20261118.rbf), shown as "Netplay > Cores" in the MiSTer's main
+   menu; the binary is MiSTer_online,
    NetPong goes to games/NES/NetPong/.
-   From v0.6 or older: netplay_on (step 2) removes the old copies in _Console
-   and _Computer, and older versions in _Netplay. Without that, game shortcuts (MGL files, MiSTer_SAM) would
-   start the netplay core instead of your normal one.
+   From an older version: netplay_on (step 2) moves the cores v0.7 had in
+   _Netplay to _Netplay/_Cores and removes older versions, and the old copies
+   v0.6 or older left in _Console and _Computer. Without that, game shortcuts
+   (MGL files, MiSTer_SAM) would start the netplay core instead of your normal
+   one.
    If you already have a netplay.ini, keep yours and change peer= or server= in it.
-   (A kit made with --keep-ini has netplay.ini.example instead: rename it to
-   netplay.ini only if you have none.)
+   (A kit made with --keep-ini, as the releases are, has netplay.ini.example
+   instead, so your netplay.ini is never replaced: netplay_on makes netplay.ini
+   from it when you have none.)
 
 2. Scripts menu -> netplay_on. The MiSTer restarts with the netplay binary.
    Your normal binary is kept as MiSTer_offline; netplay_off brings it back.
@@ -127,18 +150,29 @@ NES, SNES, GAME BOY 2P, GBA, NEO GEO, ARCADE AND AO486 NETPLAY - GETTING STARTED
    database (checked against its MD5) and put it there; the MiSTer needs the
    network for that.
 
-3. Start NES_netplay (under Netplay). In the OSD:
+UPDATES: a release's kit has downloader_misternetplay.ini. MiSTer's
+   downloader reads it from the root of the SD card, so update_all (or
+   downloader) also brings netplay's next releases: new netplay cores,
+   MiSTer_online and the scripts. It never touches MiSTer, MiSTer.ini,
+   netplay.ini or your other cores, and nothing needs ticking in update_all.
+   After an update the MiSTer says "update_all brought a new version": run
+   Scripts -> netplay_on. Delete the file to stop the updates. When
+   update_all installs a new official MiSTer binary, netplay is off
+   afterwards: run netplay_on again (your new binary is kept as
+   MiSTer_offline).
+
+3. Start NES_netplay (under Netplay > Cores). In the OSD:
      Advanced -> RAM Clear -> $00
      Netplay  -> Host on one MiSTer, Join on the other
      Save settings (at the bottom of the menu), or RAM Clear is lost at restart.
 
-SNES: start SNES_netplay (under Netplay). OSD Netplay -> Host or Join, the
+SNES: start SNES_netplay (under Netplay > Cores). OSD Netplay -> Host or Join, the
    same as NES; no other settings needed (both must have the same OSD settings).
    Games come from your own games/SNES folder (both need the same file) or from
    the server. Not supported: MSU-1, BS-X/Satellaview, games with a clock
    (S-RTC, SPC7110 RTC) and SPC music files.
 
-GAME BOY 2P: start GAMEBOY2P_netplay (under Netplay). It runs two Game Boys
+GAME BOY 2P: start GAMEBOY2P_netplay (under Netplay > Cores). It runs two Game Boys
    linked by cable; the host plays Game Boy 1, the join Game Boy 2, and both
    screens are shown. Games go in games/GAMEBOY2P (.gb/.gbc). OSD Netplay ->
    Host or Join, then load a game (same file on both, same file extension).
@@ -185,7 +219,7 @@ GBA WIRELESS ADAPTER (GBA_netplay): games that use Nintendo's GBA Wireless
    akouzoukos: download it from https://akouzoukos.com/apotris/downloads and
    put Apotris.gba in games/GBA (2 player battle -> wireless).
 
-AO486 (PC) NETWORK GAMES (_Netplay/ao486_netplay.rbf): the MiSTer ao486 core
+AO486 (PC) NETWORK GAMES (_Netplay/_Cores/ao486_netplay): the MiSTer ao486 core
    with an NE2000 network card. Up to eight MiSTers in a room share a small
    network, so DOS games with IPX network play see each other as on a LAN:
    Doom, Duke Nukem 3D, Warcraft II, Command & Conquer, Blood ... Each MiSTer
@@ -237,7 +271,7 @@ WITH A SERVER (server= and key= are set in netplay.ini)
    "... (missing game)" in Rooms        you do not have that game (same md5)
 
 Check: the files must have the md5 sums in md5sums.txt. Over ssh on the MiSTer:
-  cd /media/fat && md5sum MiSTer_online _Netplay/*_netplay_*.rbf _Arcade/cores/jtbubl-netplay_*.rbf
+  cd /media/fat && md5sum MiSTer_online _Netplay/_Cores/*_netplay_*.rbf _Arcade/cores/jtbubl-netplay_*.rbf
 Always pass on the zip file, not loose files: some transfers (FTP in ASCII
 mode, git) change line endings in binaries, and MiSTer_online then does not
 start (black screen). To recover, put the SD card in a computer: delete

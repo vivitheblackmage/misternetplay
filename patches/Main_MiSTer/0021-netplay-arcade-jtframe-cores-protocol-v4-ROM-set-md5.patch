@@ -1,7 +1,7 @@
 From 647693275055426c8cafbbdeeba6aabfc9462613 Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Sun, 8 Nov 2026 13:21:42 +0100
-Subject: [PATCH 21/42] netplay: arcade (jtframe cores), protocol v4: ROM set
+Subject: [PATCH 021/106] netplay: arcade (jtframe cores), protocol v4: ROM set
  md5 from the MRA, the host's DIP switches, OSD starts the session
 ---
  support/arcade/mra_loader.cpp         |   6 +

@@ -1,7 +1,7 @@
 From 02d7c00d6a5053bcfd256eba7b257ea7429fe81e Mon Sep 17 00:00:00 2001
 From: netplay <netplay@localhost>
 Date: Thu, 12 Nov 2026 22:37:46 +0100
-Subject: [PATCH 41/42] netplay: wireless link resends the oldest unacked
+Subject: [PATCH 041/106] netplay: wireless link resends the oldest unacked
  packet after 1.5 round trips (a lost packet stalled the game's data 100 ms;
  homebrew gives up after 10 frames)
 ---

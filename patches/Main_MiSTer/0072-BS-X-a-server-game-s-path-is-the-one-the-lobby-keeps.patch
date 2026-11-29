@@ -1,0 +1,25 @@
+From 228e156619ca659d40c8fcc30e6a24840260fe15 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 22 Nov 2026 19:13:03 +0100
+Subject: [PATCH 072/106] BS-X: a server game's path is the one the lobby keeps
+ (it was doubled)
+---
+ support/netplay/netplay.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index 93ed26f..e682926 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -2316,7 +2316,7 @@ bool netplay_server_game(const std::string &md5, std::string *path)
+ 	std::lock_guard<std::mutex> g(cat_mtx);
+ 	auto it = srv_games.find(md5);
+ 	if (it == srv_games.end()) return false;
+-	*path = games_dir + "/" + it->second;
++	*path = it->second;                               // srv_games holds the whole path
+ 	struct stat st;
+ 	return !stat(path->c_str(), &st) && S_ISREG(st.st_mode);
+ }
+-- 
+2.43.0
+

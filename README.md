@@ -196,8 +196,8 @@ computer. Then on **each** MiSTer:
 1. Copy everything in the folder `SD card` to the root of the MiSTer's SD card
    (where `_Console` is), over the network share or with the card in a
    computer. None of your files is overwritten:
-   - `_Netplay/`: the netplay cores in their own folder, shown as **Netplay**
-     in the MiSTer's main menu: `NES_netplay`, `SNES_netplay`,
+   - `_Netplay/_Cores/`: the netplay cores in their own folder, shown as
+     **Netplay > Cores** in the MiSTer's main menu: `NES_netplay`, `SNES_netplay`,
      `GAMEBOY2P_netplay`, `GBA_netplay`, `NeoGeo_netplay` and `ao486_netplay`,
      each with its build date as MiSTer's own cores have it
      (`NES_netplay_20261118.rbf`). Your normal cores are not changed.
@@ -209,8 +209,11 @@ computer. Then on **each** MiSTer:
      `Scripts/.config/netplay/normal_main.py`),
      `Scripts/ao486_netplay_install.sh`, `Scripts/ao486_netplay_uninstall.sh`
    - `games/AO486/NETPLAY.IMG`: the ao486 DOS kit
-   - `netplay.ini`: the settings (keep yours if you already have one)
+   - `netplay.ini.example`: the settings (netplay_on makes `netplay.ini` from
+     it when you have none; yours is never replaced)
    - `games/NES/NetPong/NetPong.nes`
+   - `downloader_misternetplay.ini`: lets update_all bring the next releases
+     (see [Updates](#updates))
 2. On the MiSTer: **Scripts → netplay_on**. Your binary is saved as
    `MiSTer_offline`, `MiSTer_online` becomes `MiSTer`, and the MiSTer
    reboots. **Scripts → netplay_off** switches back. If an older netplay_on
@@ -219,21 +222,43 @@ computer. Then on **each** MiSTer:
    against its MD5) and put it there; the MiSTer needs the network for that.
    netplay_on also removes
    older netplay cores: see [Updating from v0.6 or older](#updating-from-v06-or-older).
-3. NES: start **Netplay → NES_netplay**. In the OSD: **Advanced → RAM Clear → $00**,
+3. NES: start **Netplay → Cores → NES_netplay**. In the OSD: **Advanced → RAM Clear → $00**,
    then **Save settings** at the bottom of the menu (both players need the
    same settings).
-4. SNES: start **Netplay → SNES_netplay**. Nothing to set up; both players need
+4. SNES: start **Netplay → Cores → SNES_netplay**. Nothing to set up; both players need
    the same OSD settings.
-5. Game Boy 2P: start **Netplay → GAMEBOY2P_netplay**. Put the games
+5. Game Boy 2P: start **Netplay → Cores → GAMEBOY2P_netplay**. Put the games
    (`.gb`, `.gbc`) in `games/GAMEBOY2P`. Nothing to set up.
 6. Arcade: start **Arcade → Bubble Bobble (US, Ver 5.1) [netplay]**. Nothing
    to set up; the DIP switches are the host's during a session.
-7. GBA: start **Netplay → GBA_netplay**. In the OSD: **Hardware → Link Port →
+7. GBA: start **Netplay → Cores → GBA_netplay**. In the OSD: **Hardware → Link Port →
    Wireless Adapter**. See [GBA Wireless Adapter](#gba-wireless-adapter).
-8. Neo Geo: start **Netplay → NeoGeo_netplay** with **System Type → Console
+8. Neo Geo: start **Netplay → Cores → NeoGeo_netplay** with **System Type → Console
    (AES)**. See [Neo Geo](#neo-geo).
 9. ao486: **Scripts → ao486_netplay_install** once (with the ao486 core
    closed). See [ao486 (PC)](#ao486-pc).
+
+### Updates
+
+From v0.8 the `SD card` folder has `downloader_misternetplay.ini`. MiSTer's
+downloader reads every `downloader_*.ini` in the root of the card, so
+**update_all** (or downloader) then also takes netplay's files from this
+project's latest release on GitHub: new netplay cores, `MiSTer_online` and the
+scripts, and it removes the older netplay cores it put there. It never
+touches `MiSTer`, `MiSTer.ini`, `netplay.ini` or your other cores. Nothing
+needs to be ticked in update_all's menus.
+
+After an update the MiSTer says so when the lobby or a netplay core starts
+("update_all brought a new version"): run **Scripts → netplay_on** to switch
+to it. Delete `downloader_misternetplay.ini` to stop the updates; without it
+you update as before, by copying the new `SD card` folder.
+
+When update_all installs a new official MiSTer binary, netplay is off
+afterwards (that happened before this file too): run **Scripts → netplay_on**
+again. Your new official binary is kept as `MiSTer_offline`.
+
+The server updates itself from its admin page: see
+[Running the server](#running-the-server).
 
 ### Updating from v0.6 or older
 
@@ -244,12 +269,16 @@ the MiSTer then takes the file whose name sorts last, which is
 `NES_netplay.rbf`. Such shortcuts started the netplay core instead of your
 normal one. Starting a core from the menu was never affected.
 
-Since v0.7 the cores are in `_Netplay`, where no shortcut to `_Console` finds
-them. After copying the new `SD card` folder, run **Scripts → netplay_on**: it
-removes the old `_Console/NES_netplay.rbf`, `SNES_netplay.rbf`,
-`GAMEBOY2P_netplay.rbf`, `GBA_netplay.rbf`, `NeoGeo_netplay.rbf` (and
-`_Computer/ao486_netplay.rbf` from a test kit) once their new copy is in
-`_Netplay`, older versions in `_Netplay`, and `_Arcade/cores/jtbubl-netplay.rbf`.
+Since v0.7 the cores are in their own folder, where no shortcut to `_Console`
+finds them: `_Netplay` in v0.7, `_Netplay/_Cores` since v0.8 (so the Netplay
+folder shows Cores, DOS Games, Host and Join). After copying the new `SD card`
+folder, run **Scripts → netplay_on**: it moves the cores v0.7 left in
+`_Netplay` to `_Netplay/_Cores`, removes the old `_Console/NES_netplay.rbf`,
+`SNES_netplay.rbf`, `GAMEBOY2P_netplay.rbf`, `GBA_netplay.rbf`,
+`NeoGeo_netplay.rbf` (and `_Computer/ao486_netplay.rbf` from a test kit) once
+their new copy is in `_Netplay/_Cores`, older versions, and
+`_Arcade/cores/jtbubl-netplay.rbf`, and points the DOS game shortcuts in
+`_Netplay/_DOS Games` at the core's new place.
 
 If you stay on v0.6 or older for now, delete those files in `_Console` by hand
 when you are not using netplay, or rename them so they do not start with the
@@ -277,7 +306,7 @@ Start the server (below), then on each MiSTer set in `/media/fat/netplay.ini`:
 [netplay]
 server=myserver.example.net:7845
 key=<the key from netplay-server.ini>
-name=Alex            ; your name in the room list, at most 16 characters
+name=Alex            ; your name in the room list, at most 12 characters
 delay=4
 ```
 
@@ -387,7 +416,7 @@ All settings are described in [`tools/netplay.ini.example`](tools/netplay.ini.ex
   they start `ao486_netplay`; the originals keep the normal ao486 core. One
   disk by hand: mount `NETPLAY.IMG` as floppy A: and type `A:\INSTALL`
   (`A:\UNINSTALL`).
-- **Play:** start the game from **Netplay → DOS Games** (or **Netplay →
+- **Play:** start the game from **Netplay → DOS Games** (or **Netplay → Cores →
   ao486_netplay** with a game disk). OSD,
   Hardware page: **Netplay → Host** on one MiSTer and **Join** on the others
   (this turns **Network** on too), then **Reset**. The OSD says
@@ -422,6 +451,41 @@ The first start writes `netplay-server.ini` with a random key. Forward port
 **7845, UDP and TCP**, to that computer. Open rooms show in a browser at
 `http://<server>:7845/` (no key needed; `public_page=no` in `netplay-server.ini` asks for `?key=`). The server's games go in `roms/NES` (or
 `roms` itself), `roms/SNES` and `roms/GB`. Details: [`server/README.md`](server/README.md).
+
+**Updates:** the admin page's **Updates** shows when a new release is out;
+**Install** fetches the server for that computer from the release, checks it
+against the release's signed list, keeps the running one as `.old` and
+restarts (a Raspberry Pi with `install-linux.sh` through its service). The
+server asks GitHub once a day while the admin page is open; `updates=off` in
+`netplay-server.ini` (or Features) turns that off.
+
+## The Satellaview town (SNES)
+
+The server can broadcast a BS-X town of its own to the SNES core's
+Satellaview receiver. Walking into its buildings gives the server's rooms and
+games, high scores, news from feeds, articles and scanned magazines, polls
+and live quizzes, a challenge board, radio stations, BS programs to download
+and play, TV channels and the town's week. With `events=on` a boss comes to
+town on a schedule and everyone on netplay fights it together, and the arena
+holds one-against-one duels; heroes level up and dress in the armory.
+
+On the MiSTer:
+
+- The kit's SNES core (`_Netplay/_Cores/SNES_netplay_*.rbf`) has the
+  receiver, and the kit's Main fetches the town from the server in
+  `netplay.ini` (`bsx=server` is the default when `server=` is set).
+- A BS-X BIOS of your own, as `bsx_bios.rom` in your SNES games folder, or a
+  BS game (`.bs`) with `bsx_bios.rom` next to it. Neither is included. Load
+  it in the SNES core from `_Netplay/_Cores`; the town comes from the server.
+- `bsx_keep=on` in `netplay.ini` keeps a downloaded program on the SD card
+  (off: it lives in memory only).
+
+On the server: `bsx=on` in `netplay-server.ini` (and `events=on` for the boss
+and the arena). The town is built on the admin page,
+`http://localhost:7845/admin`, from the server's own computer or its home
+network. The town's week is also a page for everyone at
+`http://<server>:7845/schedule` unless it is turned off there. Details:
+[`server/README.md`](server/README.md).
 
 ## Troubleshooting
 

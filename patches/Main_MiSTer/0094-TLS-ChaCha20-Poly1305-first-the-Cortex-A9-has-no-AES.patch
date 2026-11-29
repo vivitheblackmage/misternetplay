@@ -1,0 +1,56 @@
+From 400eda72c3caf36b75885af2dfec93e13bb1009d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Wed, 25 Nov 2026 22:06:55 +0100
+Subject: [PATCH 094/106] TLS: ChaCha20-Poly1305 first (the Cortex-A9 has no
+ AES instructions: BearSSL's AES-GCM went at about 300 KB/s with a core busy);
+ a program picked again while it is fetched goes on
+---
+ support/netplay/http_req.cpp | 7 +++++--
+ support/snes/bsx.cpp         | 3 +++
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/support/netplay/http_req.cpp b/support/netplay/http_req.cpp
+index 3b86aaf..10a6f6a 100644
+--- a/support/netplay/http_req.cpp
++++ b/support/netplay/http_req.cpp
+@@ -347,10 +347,13 @@ int tcp_connect(const std::string &host, uint16_t port, const std::function<bool
+ enum Opened { OPEN_OK, OPEN_FAIL, OPEN_NOT_TRUSTED };
+ 
+ // the suites taken: the server's certificate is ECDSA P-256 (its own), so
+-// ECDHE with ECDSA and AEAD only
++// ECDHE with ECDSA and AEAD only. ChaCha20-Poly1305 first: the MiSTer's
++// Cortex-A9 has no AES instructions, and BearSSL's constant-time AES-GCM there
++// went at about 300 KB/s with a whole core busy (a program of the broadcast
++// list, 2026-11-25); a Go server takes the client's first choice of the two.
+ const uint16_t SUITES[] = {
+-	BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+ 	BR_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
++	BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+ 	BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+ };
+ 
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index 6cfd9c6..fef0056 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -37,6 +37,7 @@
+ static BsxFeed *feed;
+ static BsxNet *net;
+ static BsxProgramGet *prog;    // a program of the broadcast list being fetched (bsx_program.cpp)
++static std::string prog_id;    // its id
+ static std::string net_host, net_key;   // the server the broadcast comes from
+ static uint16_t net_port;
+ static unsigned long prog_shown;        // when its progress was last shown
+@@ -223,7 +224,9 @@ static bool matchmaker(uint16_t ch)
+ 		// a program of the broadcast list (SPEC 16.8): fetched into Programs on
+ 		// the SD card on its own thread; snes_bsx_poll loads it when it is there
+ 		if (!snes || net_host.empty()) return false;
++		if (prog && prog_id == r.md5 && prog->state() == BsxProgramGet::RUNNING) return false;   // (picked again: it goes on)
+ 		delete prog;
++		prog_id = r.md5;
+ 		prog = new BsxProgramGet(net_host, net_port, net_key, r.md5, getFullPath(HomeDir()));
+ 		prog_shown = 0;
+ 		printf("BS-X: getting the program %s (%s)\n", r.md5.c_str(), r.game.c_str());
+-- 
+2.43.0
+

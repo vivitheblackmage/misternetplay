@@ -1,0 +1,32 @@
+From ac15b3876ba546076f6ca2619fcca2660a6ee91d Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 21 Nov 2026 12:06:33 +0100
+Subject: [PATCH 08/14] snes_sim: MEMSEARCH (where a string is in WRAM, SDRAM,
+ BSRAM)
+---
+ sim/snes_sim.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index 84bbd32..1f05144 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -745,6 +745,15 @@ int main(int argc, char **argv)
+ 				       (unsigned long long)fnv(fnv(FNV0, m.vram1.data(), m.vram1.size()), m.vram2.data(), m.vram2.size()),
+ 				       (unsigned long long)fnv(FNV0, m.aram.data(), m.aram.size()));
+ 				if (fd && getenv("FEED_LOG")) printf("  feed ch1 %04x gen %u free %u  ch2 %04x gen %u free %u  batches %u frames %u\n", t->bsx_ch1, t->bsx_gen1, t->bsx_free1, t->bsx_ch2, t->bsx_gen2, t->bsx_free2, fd->batches, fd->frames);
++				if (const char *ms = getenv("MEMSEARCH")) {   // where a string is in WRAM, SDRAM (ROM, PSRAM) and BSRAM
++					size_t n = strlen(ms);
++					const std::pair<const char *, std::vector<uint8_t> *> mems[] = { {"wram", &m.wram}, {"sdram", &m.sdram}, {"bsram", &m.bsram} };
++					for (auto &mm : mems) {
++						auto &v = *mm.second;
++						for (size_t a = 0; n && a + n <= v.size(); a++)
++							if (!memcmp(&v[a], ms, n)) printf("  found \"%s\" in %s at %06zx\n", ms, mm.first, a);
++					}
++				}
+ 				if (m.romhist_on) {   // the 8 most read ROM addresses of this frame
+ 					std::vector<std::pair<uint32_t, uint32_t>> v;
+ 					for (auto &e : m.romhist) v.push_back({e.second, e.first});
+-- 
+2.43.0
+
