@@ -1,0 +1,287 @@
+From 9a04aed564b67bb625aeb73d0147cc973218aa50 Mon Sep 17 00:00:00 2001
+From: ElFDA <105987554+ElFDA@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:03:22 +0000
+Subject: [PATCH] Join from the menu: wait for the room's game with a big
+ collection
+
+A room picked in Netplay > Join was looked for as soon as the lobby listed
+it, before the index of the player's games was read: it was a "(missing
+game)" room, its file was not there, and the load was tried once and given
+up without a word. The game then had to be picked by hand in _Netplay/Rooms.
+
+- netplay_room_file: false while the room's file is not in its folder; the
+  pick waits for it as long as the index takes, and says so.
+- The rooms are listed again as soon as the index is there.
+- Until the index is complete, a room's game is looked for by its file name
+  first (md5 checked): the first index of thousands of games takes minutes.
+- An index stopped half way keeps what it did.
+- "no answer from server" only when the server did not answer, not when it
+  has no games to give.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ support/netplay/netplay.cpp | 140 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 129 insertions(+), 11 deletions(-)
+
+diff --git a/support/netplay/netplay.cpp b/support/netplay/netplay.cpp
+index a544047b..f0fd77d7 100644
+--- a/support/netplay/netplay.cpp
++++ b/support/netplay/netplay.cpp
+@@ -1872,6 +1872,15 @@ static bool                               idx_running = false;
+ 
+ struct IdxEntry { long long size; long long mtime; std::string md5; };
+ 
++// With thousands of games the index is not there yet when the first
++// rooms come: the lobby lists them again when it is, and meanwhile looks for a
++// room's game by its file name (find_by_name, lobby thread).
++static std::atomic<int>                   idx_gen { 0 };       // counts the publish()es
++static std::atomic<uint64_t>              idx_done_at { 0 };   // the whole index is there since (0: not yet)
++static std::map<std::string, std::vector<std::string>> name_files;   // file name without extension, lower case -> paths
++static bool                               name_listed = false;
++static std::map<std::string, std::string> name_md5;            // md5 -> path ("" looked for, not found)
++
+ static void index_dir(const std::string &dir, int depth, std::map<std::string, IdxEntry> &cache,
+                       std::map<std::string, IdxEntry> &now)
+ {
+@@ -1903,6 +1912,65 @@ static void index_dir(const std::string &dir, int depth, std::map<std::string, I
+ 	}
+ }
+ 
++static std::string lower(std::string v);
++// The names only, no file is opened: a few seconds for a big collection
++static void name_dir(const std::string &dir, int depth)
++{
++	if (depth > 5 || dl_quit) return;
++	DIR *d = opendir(dir.c_str());
++	if (!d) return;
++	std::vector<std::string> dirs;
++	while (dirent *e = readdir(d))
++	{
++		std::string n = e->d_name;
++		if (n.empty() || n[0] == '.' || !strncasecmp(n.c_str(), "_Netplay", 8)) continue;
++		std::string p = dir + "/" + n;
++		bool is_dir = e->d_type == DT_DIR;
++		if (e->d_type == DT_UNKNOWN || e->d_type == DT_LNK)
++		{
++			struct stat st;
++			if (stat(p.c_str(), &st)) continue;
++			is_dir = S_ISDIR(st.st_mode);
++		}
++		size_t dot = n.rfind('.');
++		if (is_dir) dirs.push_back(p);
++		else if (dot != std::string::npos && is_game_ext(n.c_str() + dot)) name_files[lower(clean_file(n.substr(0, dot), 80))].push_back(p);
++	}
++	closedir(d);
++	for (const std::string &s : dirs) name_dir(s, depth + 1);
++}
++
++// The player's file with the name of the room's game, if its md5 is
++// the room's; used until the index is complete
++static std::string find_by_name(const std::string &game, const std::string &md5)
++{
++	auto known = name_md5.find(md5);
++	if (known != name_md5.end()) return known->second;
++	if (idx_done_at || !idx_gen) return "";        // (the index knows, or its saved copy is about to come)
++	if (!name_listed)
++	{
++		name_listed = true;
++		name_dir(games_root, 0);
++	}
++	std::string stem = game;
++	size_t dot = stem.rfind('.');
++	if (dot != std::string::npos && is_game_ext(stem.c_str() + dot)) stem.resize(dot);
++	std::string found;
++	auto f = name_files.find(lower(stem));
++	if (f != name_files.end())
++	{
++		for (const std::string &p : f->second)
++		{
++			struct stat st;
++			std::string h;
++			if (dl_quit) return "";
++			if (stat(p.c_str(), &st) || (unsigned long)st.st_size > max_game_size(false)) continue;
++			if (md5_of(p.c_str(), &h) && h == md5) { found = p; break; }
++		}
++	}
++	return name_md5[md5] = found;
++}
++
+ static void *index_thread(void *)
+ {
+ 	const std::string &cache_path = index_path;
+@@ -1925,6 +1993,16 @@ static void *index_thread(void *)
+ 		std::lock_guard<std::mutex> g(idx_mtx);
+ 		idx_by_md5.clear();
+ 		for (const auto &e : m) idx_by_md5.emplace(e.second.md5, e.first);
++		idx_gen++;
++	};
++	auto save = [&cache_path](const std::map<std::string, IdxEntry> &m) {
++		mkdir(cache_path.substr(0, cache_path.rfind('/')).c_str(), 0777);
++		std::string tmp = cache_path + ".tmp";
++		if (FILE *f = fopen(tmp.c_str(), "w"))
++		{
++			for (const auto &e : m) fprintf(f, "%lld\t%lld\t%s\t%s\n", e.second.size, e.second.mtime, e.second.md5.c_str(), e.first.c_str());
++			if (!fclose(f)) rename(tmp.c_str(), cache_path.c_str());
++		}
+ 	};
+ 	{
+ 		std::map<std::string, IdxEntry> same;         // usable at once: unchanged files only
+@@ -1937,15 +2015,17 @@ static void *index_thread(void *)
+ 		publish(same);
+ 	}
+ 	index_dir(games_root, 0, cache, now);
+-	if (dl_quit) return nullptr;
+-	publish(now);
+-	mkdir(cache_path.substr(0, cache_path.rfind('/')).c_str(), 0777);
+-	std::string tmp = cache_path + ".tmp";
+-	if (FILE *f = fopen(tmp.c_str(), "w"))
++	if (dl_quit)
+ 	{
+-		for (const auto &e : now) fprintf(f, "%lld\t%lld\t%s\t%s\n", e.second.size, e.second.mtime, e.second.md5.c_str(), e.first.c_str());
+-		if (!fclose(f)) rename(tmp.c_str(), cache_path.c_str());
++		// what is done stays for the next time (the first index of a big collection takes minutes)
++		size_t had = cache.size();
++		for (const auto &e : now) cache[e.first] = e.second;
++		if (cache.size() != had) save(cache);
++		return nullptr;
+ 	}
++	publish(now);
++	idx_done_at = now_ms();
++	save(now);
+ 	return nullptr;
+ }
+ 
+@@ -2077,8 +2157,10 @@ static void download_games(const std::string &key)
+ 	// the server's games for this core: roms/<core>/ (NES also roms/ itself)
+ 	std::string core_q = "&core=" + url_enc(srv_core.c_str());
+ 	unsigned long max_size = max_game_size(true);
++	bool answer = false;   // a server with no games to give is not a silent one
+ 	if (srv_mounted && http_get("/roms?" + key + core_q, &list, 1 << 20))
+ 	{
++		answer = true;
+ 		size_t total = 0;                                  // keep room in the 48 MB for room copies
+ 		std::string kq = key + core_q;
+ 		struct Ctx { int *got, *offered; const std::string *key; size_t *total; unsigned long max; } ctx { &got, &offered, &kq, &total, max_size };
+@@ -2116,16 +2198,19 @@ static void download_games(const std::string &key)
+ 
+ 	std::string cat;
+ 	if (!dl_quit && http_get("/catalog?" + key, &cat, 1 << 20))
++	{
++		answer = true;
+ 		for_lines(cat, [](const std::string &md5, const std::string &rest, void *) {
+ 			if (!is_hex(md5, 32)) return;
+ 			std::lock_guard<std::mutex> g(cat_mtx);
+ 			catalog[md5] = rest;
+ 		}, nullptr);
++	}
+ 
+ 	if (dl_quit) return;
+ 	char text[96];
+ 	if (offered && got < offered) snprintf(text, sizeof(text), "Netplay: %d of %d server games loaded", got, offered);
+-	else if (list.empty() && cat.empty()) snprintf(text, sizeof(text), "Netplay: no answer from server (check server=, key=)");
++	else if (!answer) snprintf(text, sizeof(text), "Netplay: no answer from server (check server=, key=)");
+ 	else return;
+ 	post_message(text);
+ }
+@@ -2194,7 +2279,7 @@ static void update_rooms(const std::string &list)
+ 			if (game1.empty()) game1 = "game 1";
+ 			if (game2.empty() || game2 == game1) game2 = game1 + " (2)";
+ 		}
+-		auto find_src = [](const std::string &md5) {
++		auto find_src = [](const std::string &md5, const std::string &name) {
+ 			std::string src;
+ 			{
+ 				std::lock_guard<std::mutex> g(cat_mtx);
+@@ -2207,6 +2292,7 @@ static void update_rooms(const std::string &list)
+ 				auto s = idx_by_md5.find(md5);
+ 				if (s != idx_by_md5.end()) src = s->second;
+ 			}
++			if (src.empty()) src = find_by_name(name, md5);
+ 			if (!src.empty() && copy_failed.count(md5)) src.clear();
+ 			return src;
+ 		};
+@@ -2229,7 +2315,7 @@ static void update_rooms(const std::string &list)
+ 			want[entry] = Want { RoomFile { f[0], f[3], entry, "" }, mra, "" };
+ 			continue;
+ 		}
+-		std::string src = find_src(md5a), src2 = two ? find_src(md5b) : "";
++		std::string src = find_src(md5a, game1), src2 = two ? find_src(md5b, game2) : "";
+ 		bool missing = src.empty() || (two && src2.empty());
+ 		// The room is a folder with the game(s) under the host's file names, so
+ 		// the core's .sav is saves/<core>/<game>.sav on both sides.
+@@ -2636,9 +2722,11 @@ static void *lobby_thread(void *)
+ 	}
+ 	bool arc_indexed = false;
+ 	uint64_t last = 0, started = now_ms();
++	int gen = 0;
+ 	while (!dl_quit)
+ 	{
+ 		uint64_t now = now_ms();
++		if (gen != idx_gen) { gen = idx_gen; last = 0; }   // the player's games are known now: the rooms again
+ 		if (arc_menu && !menu_host_at && now - started >= 10000) menu_host_at = 1;   // (no rooms answer yet: the Host lists anyway)
+ 		if (srv_mounted && (!last || now - last >= 3000))
+ 		{
+@@ -2729,6 +2817,11 @@ static void server_games_start(const std::string &keep = "")
+ 		my_room.clear();
+ 	}
+ 	copy_failed.clear();
++	idx_gen = 0;
++	idx_done_at = 0;
++	name_listed = false;
++	name_files.clear();
++	name_md5.clear();
+ 	dl_quit = false;
+ 	dl_running = pthread_create(&dl_thread, nullptr, lobby_thread, nullptr) == 0;
+ }
+@@ -2770,15 +2863,23 @@ static bool in_rooms(const std::string &full)
+ // The matchmaker (support/snes/bsx.cpp): the game file of a room
+ // in this core's _Netplay/Rooms, by the room's id. Loading it joins the room,
+ // as picking it in the OSD does. False when the lobby does not list the room.
++// False too while its game is not in the folder ("missing game"): the room
++// is listed before the player's games are known. room_listed: the room is there.
++static bool room_listed = false;
+ bool netplay_room_file(const std::string &room_id, std::string *path)
+ {
++	room_listed = false;
+ 	if (rooms_dir.empty() || room_id.empty()) return false;
+ 	std::lock_guard<std::mutex> g(lobby_mtx);
+ 	for (const auto &r : room_files)
+ 	{
+ 		if (r.second.id == room_id && !r.second.file1.empty())
+ 		{
+-			*path = rooms_dir + "/" + r.first + "/" + r.second.file1;
++			std::string dir = rooms_dir + "/" + r.first + "/";
++			room_listed = true;
++			struct stat st;
++			if (stat((dir + r.second.file1).c_str(), &st) || (!r.second.file2.empty() && stat((dir + r.second.file2).c_str(), &st))) return false;
++			*path = dir + r.second.file1;
+ 			return true;
+ 		}
+ 	}
+@@ -2879,6 +2980,23 @@ static void bsx_go_poll()
+ 		else user_io_status_set(osd_netplay_bits(), 3);   // osd_modes[3]: Join (a room picked, whatever the OSD said)
+ 		user_io_file_tx(path.c_str(), go_index(path), 1, 0, 0);   // (with its save, as the OSD loads it)
+ 	}
++	else if (go_kind == "room" && room_listed)
++	{
++		// the room is there, its game not found yet: as long as the index of the player's games takes
++		static uint64_t said = 0;
++		uint64_t t = now_ms(), done = idx_done_at;
++		go_since = t;
++		if (done && t - done > 8000)
++		{
++			go_state = 2;
++			post_message("Netplay: you don't have the game of this room");
++		}
++		else if (!done && t - said > 8000)
++		{
++			said = t;
++			Info("Looking for the game\nin your files...", 4000);
++		}
++	}
+ 	else if (now_ms() - go_since > 30000)
+ 	{
+ 		go_state = 2;
+-- 
+2.47.3
+
