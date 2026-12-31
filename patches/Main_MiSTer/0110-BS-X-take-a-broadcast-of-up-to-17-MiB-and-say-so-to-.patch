@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sun, 06 Dec 2026 20:05:10 +0000
+Subject: [PATCH 110/114] BS-X: take a broadcast of up to 17 MiB and say so to
+ the server (max=)
+
+The server now takes broadcasts of up to 16 MiB of files (a week of
+broadcasts with its 1 MB programs is about 7 MB). Main reads a /bsx body
+of up to 17 MiB (BODY_MAX) and asks with &max=<BODY_MAX>, so a server
+sends it the whole broadcast; a server sends an older Main without max=
+the broadcast without its largest channels. http_request hands the body
+over without copying it.
+
+The packet files' comment is shorter.
+
+T3 test_bsx_net: a fake server's 5.8 MB body held whole and asked with
+max=, one larger than BODY_MAX not taken; the real server with a 5.2 MB
+SatData: every file held.
+---
+ support/netplay/http_req.cpp          |   6 +-
+ support/netplay/test/test_bsx_net.cpp | 116 +++++++++++++++++++++++++-
+ support/snes/bsx.cpp                  |   4 +-
+ support/snes/bsx_net.cpp              |   2 +-
+ support/snes/bsx_net.h                |   7 +-
+ 5 files changed, 128 insertions(+), 7 deletions(-)
+
+diff --git a/support/netplay/http_req.cpp b/support/netplay/http_req.cpp
+index 10a6f6a..be0e40e 100644
+--- a/support/netplay/http_req.cpp
++++ b/support/netplay/http_req.cpp
+@@ -543,7 +543,11 @@ int http_request(const std::string &host, uint16_t port, const char *method, con
+ 	size_t hdr = resp.find("\r\n\r\n");
+ 	int code = 0;
+ 	if (!ok || hdr == std::string::npos || sscanf(resp.c_str(), "HTTP/1.%*d %d", &code) != 1) return -1;
+-	if (out) *out = resp.substr(hdr + 4);
++	if (out)
++	{
++		resp.erase(0, hdr + 4);                    // (no copy: a broadcast is up to 17 MiB)
++		out->swap(resp);
++	}
+ 	return code;
+ }
+ 
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 83583f9..6309fbd 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -2,7 +2,8 @@
+ // (support/snes/bsx_net.cpp). bsx_parse against good and broken bodies; with
+ // NP_BSX_SERVER (a netplay-server binary) also against the real server: the
+ // files Main holds are the ones the server exports (-export-bsx), an unchanged
+-// broadcast answers 304, a wrong key gets nothing, and stopping is quick.
++// broadcast answers 304, a wrong key gets nothing, and stopping is quick; a
++// broadcast of more than 4 MiB arrives whole (max=).
+ #include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -174,6 +175,42 @@ static void test_server(const char *bin)
+ 	if (system(rm.c_str())) {}
+ }
+ 
++// The real server with a SatData of 5.2 MB (more than an older Main reads):
++// Main holds every file, none left out.
++static void test_server_big(const char *bin)
++{
++	char tmpl[] = "/tmp/test_bsx_net_big.XXXXXX";
++	std::string dir = mkdtemp(tmpl);
++	std::string ini = dir + "/netplay-server.ini";
++	std::ofstream(ini) << "port=18760\nkey=test key\nbsx=on\n";
++	std::string sat = dir + "/bsx/SatData";
++	mkdir((dir + "/bsx").c_str(), 0755);
++	mkdir(sat.c_str(), 0755);
++	std::ofstream(sat + "/BSX0124-0.bin", std::ios::binary) << "map";
++	int count = 1;
++	struct { const char *lci; int packets; } chans[] = {{"0128", 32}, {"0137", 32}, {"0138", 32}, {"026D", 32}, {"0360", 16}, {"0270", 16}};
++	for (auto &c : chans)
++		for (int n = 0; n < c.packets; n++, count++)
++			std::ofstream(sat + "/BSX" + c.lci + "-" + std::to_string(n) + ".bin", std::ios::binary) << std::string(32778, (char)n);
++	pid_t srv = run_server(bin, ini, nullptr, nullptr);
++	std::this_thread::sleep_for(std::chrono::milliseconds(400));
++	{
++		BsxNet net("127.0.0.1", 18760, "test key", 150);
++		check(wait_for([&] { return net.version() != 0; }, 10000), "server big: a broadcast of 5.2 MB arrives");
++		int held = 0;
++		std::vector<uint8_t> got;
++		for (uint16_t lci : {0x124, 0x128, 0x137, 0x138, 0x26D, 0x360, 0x270})
++			for (int n = 0; n < 32; n++) held += net.file(lci, n, got);
++		char what[80];
++		snprintf(what, sizeof(what), "server big: every file held (%d of %d)", held, count);
++		check(held == count, what);
++	}
++	kill(srv, SIGTERM);
++	waitpid(srv, nullptr, 0);
++	std::string rm = "rm -rf '" + dir + "'";
++	if (system(rm.c_str())) {}
++}
++
+ // The matchmaker's room index: only well-formed lines count.
+ static void test_room_index()
+ {
+@@ -333,6 +370,80 @@ static void test_fast()
+ 	close(ls);
+ }
+ 
++// A broadcast of more than 4 MiB (a week of broadcasts: 1 MB programs of 32
++// packets of 32 KB): Main says how much it reads (max=, BODY_MAX) and holds
++// all of it; one larger than BODY_MAX is not taken.
++static void test_big()
++{
++	int ls = socket(AF_INET, SOCK_STREAM, 0);
++	int one = 1;
++	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++	sockaddr_in a{};
++	a.sin_family = AF_INET;
++	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	a.sin_port = htons(18751);
++	if (bind(ls, (sockaddr *)&a, sizeof(a)) || listen(ls, 8))
++	{
++		printf("SKIP big part: no port 18751\n");
++		close(ls);
++		return;
++	}
++	std::vector<std::pair<uint32_t, std::string>> files = {{bsx_file_key(0x124, 0), "map"}};
++	for (uint16_t lci : {0x128, 0x137, 0x138, 0x26D, 0x26E, 0x360})
++		for (int n = 0; n < (lci == 0x360 ? 16 : 32); n++) files.push_back({bsx_file_key(lci, n), std::string(32778, (char)n)});
++	const std::string week = body(9, files);                         // 5.8 MB
++	const std::string huge = body(10, {{bsx_file_key(0x124, 0), std::string(BsxNet::BODY_MAX + 8192, 'x')}});
++	std::string line_seen;
++	std::mutex m;
++	std::atomic<bool> stop{false};
++	std::thread srv([&] {
++		while (!stop)
++		{
++			fd_set fs;
++			FD_ZERO(&fs);
++			FD_SET(ls, &fs);
++			timeval tv{0, 50000};
++			if (select(ls + 1, &fs, nullptr, nullptr, &tv) <= 0) continue;
++			int c = accept(ls, nullptr, nullptr);
++			if (c < 0) continue;
++			char req[2048];
++			ssize_t n = recv(c, req, sizeof(req) - 1, 0);
++			req[n > 0 ? n : 0] = 0;
++			std::string line = std::string(req).substr(0, std::string(req).find('\r'));
++			{
++				std::lock_guard<std::mutex> g(m);
++				line_seen = line;
++			}
++			const std::string &b = line.find("key=huge") != std::string::npos ? huge : week;
++			std::string out = "HTTP/1.0 200 OK\r\nContent-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b;
++			for (size_t at = 0; at < out.size(); )
++			{
++				ssize_t k = send(c, out.data() + at, out.size() - at, MSG_NOSIGNAL);
++				if (k <= 0) break;
++				at += (size_t)k;
++			}
++			close(c);
++		}
++	});
++	{
++		BsxNet net("127.0.0.1", 18751, "big", 60000);
++		check(wait_for([&] { return net.version() == 9; }, 10000), "big: a broadcast of 5.8 MB arrives");
++		std::vector<uint8_t> got;
++		check(net.file(0x26E, 31, got) && got.size() == 32778 && got[0] == 31, "big: its last program's last packet");
++		check(net.file(0x124, 0, got) && got.size() == 3, "big: its channel map");
++		std::lock_guard<std::mutex> g(m);
++		check(line_seen.find("&max=" + std::to_string(BsxNet::BODY_MAX) + "&v=") != std::string::npos, "big: Main says how much it reads (max=)");
++	}
++	{
++		BsxNet net("127.0.0.1", 18751, "huge", 60000);
++		std::this_thread::sleep_for(std::chrono::milliseconds(1500));
++		check(net.version() == 0, "big: one larger than BODY_MAX is not taken");
++	}
++	stop = true;
++	srv.join();
++	close(ls);
++}
++
+ // the clock's answer and the RTC's time from it
+ static void test_clock()
+ {
+@@ -357,7 +468,8 @@ int main()
+ 	test_fast();
+ 	const char *srv = getenv("NP_BSX_SERVER");
+ 	struct stat sb;
+-	if (srv && !stat(srv, &sb)) test_server(srv);
++	test_big();
++	if (srv && !stat(srv, &sb)) { test_server(srv); test_server_big(srv); }
+ 	else printf("SKIP server part: NP_BSX_SERVER not set or missing\n");
+ 	printf("%s test_bsx_net: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
+ 	return failed ? 1 : 0;
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index cc79036..b956ce3 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -2,8 +2,8 @@
+ //
+ // When a BS-X game (a .bs file, or bsx_bios.rom itself) is loaded, Main turns
+ // the core's feed on: every channel except the time is then served from the
+-// same BSXhhhh-N.bin packet files Snes9x and bsnes-plus read.
+-// Where they come from (netplay.ini bsx=):
++// same BSXhhhh-N.bin packet files Snes9x and bsnes-plus read. Where they
++// come from (netplay.ini bsx=):
+ //   server (the default with server=): the netplay server's broadcast
+ //     (bsx_net.cpp); a SatData folder until the server has answered
+ //   sd: a SatData folder with a channel map (BSX0124-0.bin), first found of
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 7680889..6c209c5 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -559,7 +559,7 @@ void BsxNet::run()
+ 		uint32_t have = version();
+ 		std::string body;
+ 		// with the player's name: the town's {online}
+-		int code = get(path_key + (name.empty() ? "" : who()) + "&v=" + std::to_string(have), &body);
++		int code = get(path_key + (name.empty() ? "" : who()) + "&max=" + std::to_string(BODY_MAX) + "&v=" + std::to_string(have), &body);
+ 		uint32_t v = 0;
+ 		BsxFiles fresh;
+ 		if (code == 200 && bsx_parse(body, &v, &fresh))
+diff --git a/support/snes/bsx_net.h b/support/snes/bsx_net.h
+index b40988c..225b6a3 100644
+--- a/support/snes/bsx_net.h
++++ b/support/snes/bsx_net.h
+@@ -60,7 +60,12 @@ bool bsx_rt_offer_parse(const std::vector<uint8_t> &file, BsxRtOffer *out);
+ 
+ class BsxNet {
+ public:
+-	static const size_t BODY_MAX = (4 << 20) + 4096;
++	// the largest /bsx body taken: the server's broadcast of up to 16 MiB of
++	// files (a week of broadcasts with its 1 MB programs is about 7 MB) and 8
++	// bytes each; Main asks with max=BODY_MAX, and a server sends a larger
++	// broadcast without its largest channels (an older Main took 4 MiB + 4 KiB
++	// and says nothing)
++	static const size_t BODY_MAX = 17u << 20;
+ 
+ 	BsxNet(const std::string &host, uint16_t port, const std::string &key, unsigned interval_ms = 30000, const std::string &name = "");
+ 	~BsxNet();                       // stops and joins the thread
+-- 
+2.43.0
+

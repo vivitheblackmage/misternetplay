@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Sat, 05 Dec 2026 16:25:48 +0000
+Subject: [PATCH 108/113] test_bsx_rt: against the real .NET server too
+ (NP_RT_SERVER, make RT_SERVER=)
+
+Two BsxNets in the world, Ana's X at random moments: the time until Bo's
+file() has it, with world_realtime=off (HTTP) and on (UDP). Skipped without
+the server.
+---
+ support/netplay/test/Makefile        |  4 +-
+ support/netplay/test/test_bsx_rt.cpp | 90 ++++++++++++++++++++++++++++
+ 2 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index ae54bc0..96c97c0 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -26,7 +26,7 @@ test: test_version_note test_netplay test_rfu test_rfu_link test_ne2000 test_eth
+ 	./test_netplay
+ 	./test_bsx_feed
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_net
+-	./test_bsx_rt
++	NP_RT_SERVER=$(RT_SERVER) ./test_bsx_rt
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_bsx_program
+ 	./test_bsx_radio
+ 	NP_BSX_SERVER=$(BSX_SERVER) ./test_score
+@@ -112,6 +112,8 @@ test_bsx_feed: test_bsx_feed.cpp ../../snes/bsx_feed.cpp ../../snes/bsx_feed.h
+ 
+ # the server's Satellaview broadcast (SPEC 16.5); BSX_SERVER: a netplay-server with GET /bsx
+ BSX_SERVER ?= $(abspath ../../../../server/build/netplay-server-linux-amd64)
++# the .NET server (netplay-server-dotnet, published) for test_bsx_rt's real-server part (world=on); none: skipped
++RT_SERVER ?=
+ test_score: test_score.cpp ../score_logic.cpp ../score_logic.h ../http_req.cpp ../http_req.h $(BEAR)
+ 	$(CXX) $(CXXFLAGS) $(BEAR_INC) -o $@ test_score.cpp ../score_logic.cpp ../http_req.cpp $(BEAR) -lpthread
+ 
+diff --git a/support/netplay/test/test_bsx_rt.cpp b/support/netplay/test/test_bsx_rt.cpp
+index c89917b..3654aaf 100644
+--- a/support/netplay/test/test_bsx_rt.cpp
++++ b/support/netplay/test/test_bsx_rt.cpp
+@@ -13,15 +13,24 @@
+ //     of the datagrams lost at random: every word still once
+ //   gone: the server forgot the session: HTTP, a new offer, and on
+ //   anew: a Main that starts anew (core reload) goes on with the session's count
++// With NP_RT_SERVER (the .NET netplay server, world=on) also against the real
++// server: two BsxNets, Ana and Bo, in the world; Ana's X as the Zelda pack
++// sends it (a word every 4 frames), the time until Bo's live packet has it,
++// with world_realtime=off (HTTP) and on (UDP).
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
++#include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
+ #include <unistd.h>
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <fstream>
+ #include <functional>
+ #include <mutex>
+ #include <random>
+@@ -530,6 +539,83 @@ static void test_anew(FakeServer &s)
+ 	check(s.heard.size() == base + 1 && s.heard[base].seq == 1002, "anew: numbered on from the session's count");
+ }
+ 
++// The world through the real server: Ana's X from vote() to Bo's file(), in ms.
++static std::vector<double> world_delays(const char *bin, uint16_t port, bool realtime)
++{
++	std::vector<double> delays;
++	char tmpl[] = "/tmp/test_bsx_rt.XXXXXX";
++	std::string dir = mkdtemp(tmpl);
++	std::string ini = dir + "/netplay-server.ini";
++	std::ofstream(ini) << "port=" << port << "\nkey=k\nbsx=on\nworld=on\nadmin=off\ntls=off\nmembers=off\nevents=off\nupdates=off\n"
++	                   << (realtime ? "" : "world_realtime=off\n");
++	fflush(stdout);   // (else the child's freopen writes what is buffered here a second time)
++	pid_t srv = fork();
++	if (srv == 0)
++	{
++		if (chdir(dir.c_str()) || !freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) _exit(126);
++		execl(bin, bin, "-config", ini.c_str(), (char *)nullptr);
++		_exit(127);
++	}
++	// up before the first request: BsxNet asks the broadcast again only after its interval
++	check(wait_for([&] {
++		int c = socket(AF_INET, SOCK_STREAM, 0);
++		sockaddr_in a{};
++		a.sin_family = AF_INET;
++		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++		a.sin_port = htons(port);
++		bool up = !connect(c, (sockaddr *)&a, sizeof(a));
++		close(c);
++		return up;
++	}, 15000), "world: the server is up");
++	{
++		BsxNet ana("127.0.0.1", port, "k", 30000, "Ana"), bo("127.0.0.1", port, "k", 30000, "Bo");
++		Reader ra(ana), rb(bo);
++		check(wait_for([&] { return ana.version() != 0 && bo.version() != 0; }, 10000), "world: both have the broadcast");
++		// both in the world as the pack starts: place, X, Y and pose (kinds 2, 0, 1, 3)
++		for (BsxNet *n : {&ana, &bo})
++			for (uint16_t w : {0x2684, 0x2400, 0x2510, 0x2701}) n->vote(w);
++		auto x_seen = [&](uint8_t x) {
++			std::string p = live_now(bo);
++			return p.size() >= 10 && !p.compare(0, 4, "NPW2") && p[4] >= 1 && (uint8_t)p[7] == x;
++		};
++		check(wait_for([&] { return x_seen(0); }, 3000), "world: Bo sees Ana");
++		if (realtime) check(wait_for([&] { return ana.rt_state() == BsxNet::RT_ON && bo.rt_state() == BsxNet::RT_ON; }, 3000), "world: both on over UDP");
++		else check(ana.rt_state() == BsxNet::RT_OFF && bo.rt_state() == BsxNet::RT_OFF, "world: HTTP only (world_realtime=off)");
++		// a move at a random moment (else each would come just after Bo's last
++		// fetch, and HTTP would always show its whole 250 ms)
++		std::mt19937 rng(5);
++		for (int i = 1; i <= 40; i++)
++		{
++			std::this_thread::sleep_for(std::chrono::milliseconds(67 + rng() % 250));
++			uint8_t x = (uint8_t)(0x40 + i);
++			clk::time_point t = clk::now();
++			ana.vote((uint16_t)(0x2400 + x));
++			bool seen = wait_for([&] { return x_seen(x); }, 2000);
++			if (seen) delays.push_back(ms_since(t));
++		}
++		check(delays.size() == 40, "world: Bo sees each of Ana's 40 moves");
++	}
++	kill(srv, SIGTERM);
++	waitpid(srv, nullptr, 0);
++	if (system(("rm -rf '" + dir + "'").c_str())) {}
++	return delays;
++}
++
++static void test_real_server(const char *bin)
++{
++	for (bool realtime : {false, true})
++	{
++		std::vector<double> d = world_delays(bin, realtime ? 18563 : 18562, realtime);
++		if (d.empty()) continue;
++		std::sort(d.begin(), d.end());
++		double sum = 0;
++		for (double v : d) sum += v;
++		printf("[bsx_rt] real server, %s: Ana's move in Bo's file() after %.1f ms on average, median %.1f, worst %.1f (%zu moves)\n",
++		       realtime ? "UDP" : "HTTP (world_realtime=off)", sum / d.size(), d[d.size() / 2], d.back(), d.size());
++		if (realtime) check(sum / d.size() < 30, "world: UDP within 30 ms on average on localhost");
++	}
++}
++
+ int main()
+ {
+ 	BsxRtOffer o{};
+@@ -551,6 +637,10 @@ int main()
+ 	test_old_server(s);
+ 	test_realtime(s);
+ 	test_anew(s);
++	const char *rt_srv = getenv("NP_RT_SERVER");
++	struct stat sb;
++	if (rt_srv && *rt_srv && !stat(rt_srv, &sb)) test_real_server(rt_srv);
++	else printf("SKIP real server part: NP_RT_SERVER not set or missing\n");
+ 	printf("%s test_bsx_rt: %d checks, %d failed\n", failed ? "FAIL" : "PASS", checks, failed);
+ 	return failed ? 1 : 0;
+ }
+-- 
+2.43.0
+

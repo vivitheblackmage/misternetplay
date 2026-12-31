@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 29 Dec 2026 21:11:18 +0000
+Subject: [PATCH 116/116] T3: the message without a server names the server
+ repository's build script
+---
+ support/netplay/test/Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 90fb306..a907508 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -102,7 +102,7 @@ test: test_version_note test_netplay test_core_restart test_rfu test_rfu_link te
+ 	  NP_SYSTEM=ao486 NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 NP_OSD=1 NP_AO486_REPAIR=join ./run_udp_test.sh && \
+ 	  NP_SYSTEM=ao486 NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 NP_AO486_PLAYERS=3 ./run_udp_test.sh && \
+ 	  NP_SYSTEM=ao486 NP_SERVER_BIN=$$srv NP_AUTOJOIN=1 NP_OSD=1 NP_AO486_REPAIR=host NP_AO486_RELOAD=1 ./run_udp_test.sh; \
+-	else echo "SKIP udp (server): build it with server/build.sh"; fi
++	else echo "SKIP udp (server): no $$srv (the server repository's scripts/publish.sh builds it)"; fi
+ 
+ test_eth_link: test_eth_link.cpp ../eth_link.cpp ../eth_link.h ../netplay_session.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_eth_link.cpp ../eth_link.cpp
+-- 
+2.43.0
+

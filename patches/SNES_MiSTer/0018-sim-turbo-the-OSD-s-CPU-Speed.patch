@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Fri, 18 Dec 2026 23:26:58 +0000
+Subject: [PATCH 18/18] sim: --turbo, the OSD's CPU Speed
+---
+ sim/sim_top.sv   | 7 +++++--
+ sim/snes_sim.cpp | 3 +++
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/sim/sim_top.sv b/sim/sim_top.sv
+index ac17523..236832c 100644
+--- a/sim/sim_top.sv
++++ b/sim/sim_top.sv
+@@ -15,6 +15,7 @@ module sim_top (
+ 	input  [23:0] ram_mask,
+ 	input   [3:0] ram_size,
+ 	input         pal,
++	input         turbo,          // SNES.sv: status[4], the OSD's CPU Speed
+ 	input  [64:0] ext_rtc,        // SNES.sv: RTC from Main (BS-X time channel)
+ 	input         bsx_feed_en,    // BS-X receiver queues (SNES.sv: from Main over hps_ext and ioctl index 5)
+ 	input         bsx_feed_sof,
+@@ -111,6 +112,8 @@ module sim_top (
+ 	output [15:0] audio_r
+ );
+ 
++	wire turbo_allow;
++
+ // The clock gate, as Cyclone V's ALTCLKCTRL: ena is latched on the falling
+ // edge, so the gated clock never glitches. Everything of the emulated machine
+ // (main, the joypad ports, the block RAMs in the harness) runs on clk_emu.
+@@ -334,8 +337,8 @@ main #(
+ 	.DBG_BG_EN(5'b11111),
+ 	.DBG_CPU_EN(1'b1),
+ 
+-	.TURBO(1'b0),
+-	.TURBO_ALLOW(),
++	.TURBO(turbo & turbo_allow),
++	.TURBO_ALLOW(turbo_allow),
+ 	.DSP_FREQ(1'b0),
+ 
+ 	.MSU_TRACK_NUM(),
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index 8e31f24..67e2ae5 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -286,6 +286,7 @@ static const char *first_diff(const Vsim_top *a, const Vsim_top *b, uint64_t *va
+ // CRC for every frame and their WRAM is the same at the end.
+ 
+ static const uint32_t NP_BASE = 0x3FC00000;
++static bool turbo;   // --turbo: the OSD's CPU Speed
+ static const uint32_t OFF_MAGIC = 0x0000, OFF_STATUS = 0x0008, OFF_CTRL = 0x0010;
+ static const uint32_t OFF_LOCAL = 0x1000, OFF_CRC = 0x1800, OFF_INPUT = 0x2000;
+ static const uint64_t NP_MAGIC = 0x3130504E53454E53ULL;   // "SNESNP01"
+@@ -562,6 +563,7 @@ int main(int argc, char **argv)
+ 		else if (!strcmp(argv[i], "--satdata") && i + 1 < argc) satdata = argv[++i];
+ 		else if (!strcmp(argv[i], "--bspak") && i + 1 < argc) bspak = argv[++i];
+ 		else if (!strcmp(argv[i], "--save-at") && i + 2 < argc) { save_frame = atoi(argv[++i]); save_path = argv[++i]; }
++		else if (!strcmp(argv[i], "--turbo")) turbo = true;
+ 		else if (!strcmp(argv[i], "--restore") && i + 1 < argc) restore_path = argv[++i];
+ 	}
+ 
+@@ -701,6 +703,7 @@ int main(int argc, char **argv)
+ 	uint64_t frozen_cycles = 0, common = 0;
+ 	uint64_t max_cycles = m.cycle + (uint64_t)(frames + 4) * 450000ULL;   // m.cycle: after --dirty
+ 
++	m.top->turbo = turbo;
+ 	while (frame < frames && m.cycle < max_cycles + frozen_cycles) {
+ 		if (score_slots && !score_set && frame >= 1) {
+ 			for (int i = 0; i < score_slots; i++) {
+-- 
+2.43.0
+

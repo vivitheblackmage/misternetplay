@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 08 Dec 2026 17:50:25 +0000
+Subject: [PATCH 15/18] BSX: a 4 MB file's last megabyte is the BIOS's second,
+ in banks 20-3F (a patched BIOS); snes_sim loads it
+---
+ rtl/chip/BSX/BSXMap.vhd | 6 +++++-
+ sim/snes_sim.cpp        | 2 +-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/rtl/chip/BSX/BSXMap.vhd b/rtl/chip/BSX/BSXMap.vhd
+index 927ba36..113c019 100644
+--- a/rtl/chip/BSX/BSXMap.vhd
++++ b/rtl/chip/BSX/BSXMap.vhd
+@@ -86,6 +86,7 @@ architecture rtl of BSXMap is
+ 	
+ 	--BIOS
+ 	signal BIOS_ADDR		: std_logic_vector(19 downto 0);
++	signal BIOS_HI			: std_logic;
+ 	
+ 	--PSRAM
+ 	signal PSRAM_ADDR		: std_logic_vector(18 downto 0);
+@@ -251,6 +252,9 @@ begin
+ 			
+ 			if SYSCLKR_CE = '1' then
+ 				BIOS_ADDR <= CA(20 downto 16)&CA(14 downto 0);
++				-- a 4 MB file (a patched BIOS): its last megabyte is the BIOS's second,
++				-- in banks 20-3F/A0-BF; the second and third are the memory pack and PSRAM
++				BIOS_HI <= CA(21) and ROM_MASK(21);
+ 			end if;
+ 		end if;
+ 	end process;
+@@ -261,7 +265,7 @@ begin
+ 					"010"&"0"&PSRAM_MEM_ADDR when PSRAM_MEM_WR = '1' and MEM_RW_PHASE = '1'                       else	--PSRAM write only
+ 					"001"&DPAK_ADDR          when DPAK_RD = '1'                                                   else	--Datapak normal read
+ 					"010"&"0"&PSRAM_ADDR     when PSRAM_RD = '1'                                                  else	--PSRAM normal read
+-					"000"&BIOS_ADDR;
++					"0"&BIOS_HI&BIOS_HI&BIOS_ADDR;
+ 	ROM_D    <= DPAK_MEM_DO&DPAK_MEM_DO       when DPAK_MEM_WR = '1' else 
+ 					PSRAM_MEM_DATA&PSRAM_MEM_DATA when PSRAM_MEM_WR = '1' else 
+ 					x"AA55";
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index 534b12c..c8e7024 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -586,7 +586,7 @@ int main(int argc, char **argv)
+ 	if (cart.rom_type == 0x30) {
+ 		// BS-X: the memory pack follows the BIOS at 1 MB (Main sends a .bs file
+ 		// after bsx_bios.rom); without one an erased pack (all $FF)
+-		rom.resize(0x200000, 0xFF);
++		if (rom.size() < 0x200000) rom.resize(0x200000, 0xFF);   // (a 4 MB file has its own pack: BSXMap.vhd)
+ 		if (bspak) {
+ 			FILE *f = fopen(bspak, "rb");
+ 			if (!f) { perror(bspak); return 2; }
+-- 
+2.43.0
+

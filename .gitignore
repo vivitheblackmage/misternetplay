@@ -1,0 +1,18 @@
+# The patched upstream trees: recreated by ./setup.sh from the upstreams and patches/
+/NES_MiSTer/
+/SNES_MiSTer/
+/Main_MiSTer/
+/Gameboy2P_MiSTer/
+/GBA_MiSTer/
+/NeoGeo_MiSTer/
+/ao486_MiSTer/
+/jtcores/
+
+# Builds and outputs
+/dist/
+/releases/
+/runs/
+/netpong/*.o
+__pycache__/
+*.pyc
+

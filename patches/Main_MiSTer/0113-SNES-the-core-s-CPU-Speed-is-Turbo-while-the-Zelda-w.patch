@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Fri, 18 Dec 2026 23:05:32 +0000
+Subject: [PATCH 113/114] SNES: the core's CPU Speed is Turbo while the Zelda
+ world plays, and its live channel gives the game a new packet every frame
+---
+ support/netplay/test/test_bsx_feed.cpp | 21 +++++++++++++++++++++
+ support/snes/bsx.cpp                   | 19 +++++++++++++++++++
+ support/snes/bsx_feed.cpp              | 10 +++++++---
+ support/snes/bsx_feed.h                |  4 ++++
+ 4 files changed, 51 insertions(+), 3 deletions(-)
+
+diff --git a/support/netplay/test/test_bsx_feed.cpp b/support/netplay/test/test_bsx_feed.cpp
+index b3f72f1..8a048f6 100644
+--- a/support/netplay/test/test_bsx_feed.cpp
++++ b/support/netplay/test/test_bsx_feed.cpp
+@@ -151,6 +151,26 @@ static void test_one_file_repeats()
+ 	CHECK(b.gap_violations == 0, "one file: %llu packets without the 1/60 s gap", (unsigned long long)b.gap_violations);
+ }
+ 
++// the Zelda world's live channel: the server makes a packet every 15 ms, and the SNES gets a new one every frame (with
++// the broadcast's gap it was every second frame); one that is the same as the last keeps the gap, as it only costs the
++// SNES time
++static void test_live_every_frame()
++{
++	files.clear();
++	add_file(0x3F4F, 0, 90, 1);
++	Bench b;
++	b.q[0].set_channel(0x3F4F);
++	for (int i = 0; i < 64; i++) { add_file(0x3F4F, 0, 90, i + 2); b.run_ms(16); }
++	CHECK(b.r[0].packets.size() >= 55, "live: %zu packets in 1 s", b.r[0].packets.size());
++	for (size_t i = 1; i < b.r[0].packets.size(); i++)
++		if (b.r[0].packets[i] == b.r[0].packets[i - 1]) { CHECK(false, "live: packet %zu came twice", i); break; }
++	CHECK(b.r[0].bad_flags == 0, "live: %d frames with wrong start/end flags", b.r[0].bad_flags);
++	size_t n = b.r[0].packets.size();
++	b.run_ms(1000);
++	n = b.r[0].packets.size() - n;
++	CHECK(n >= 10 && n <= 35, "live: an unchanged packet %zu times in 1 s", n);
++}
++
+ static void test_sequence_and_wrap()
+ {
+ 	files.clear();
+@@ -306,6 +326,7 @@ static void test_core_reset()
+ int main()
+ {
+ 	test_one_file_repeats();
++	test_live_every_frame();
+ 	test_sequence_and_wrap();
+ 	test_bios_order();
+ 	test_slow_reader_never_overruns();
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index af60e91..e34a3fa 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -86,6 +86,23 @@ static bool read_file(const std::string &path, std::vector<uint8_t> &out)
+ 	return ok;
+ }
+ 
++// zelda_turbo: while the Zelda world plays (stream 1 on its live channel), the
++// core's CPU Speed (status bit 4) is Turbo: the game, its other players and the
++// packets together are more than the SNES's own CPU does in a frame (with
++// soldiers about, every second frame had no time for the others). As the player
++// had it when Zelda is left; changed in the OSD meanwhile, it stays so.
++static void zelda_turbo(bool on)
++{
++	static bool is = false;
++	static uint32_t before;
++	if (on == is) return;
++	is = on;
++	if (on) before = user_io_status_get("[4]");
++	else if (!user_io_status_get("[4]")) return;   // (turned off in the OSD)
++	user_io_status_set("[4]", on ? 1 : before);
++	printf("BS-X: the Zelda world %s: CPU Speed %s\n", on ? "starts" : "is left", on || before ? "Turbo" : "Normal");
++}
++
+ static void set_feed(int on)
+ {
+ 	spi_uio_cmd_cont(BSX_SET);
+@@ -146,6 +163,7 @@ void snes_bsx_radio_sector(uint8_t *buf)
+ void snes_bsx_init(const char *name)
+ {
+ 	DBG("init %s", name ? name : "-");
++	zelda_turbo(false);
+ 	// a game loaded while a program was being fetched: that one is not started
+ 	// (what it has fetched stays for next time)
+ 	booked_id.clear();   // (a booking is for the BS-X that runs)
+@@ -475,6 +493,7 @@ void snes_bsx_poll()
+ 				lgen[s] = st.gen[s];
+ 			}
+ 	}
++	zelda_turbo(from_net && st.ch[0] == BsxFeed::LIVE_CH);
+ 	if (!(w1 & 0x8000)) { DBG("feed was off (core reset?): on again"); set_feed(1); }   // the core was reloaded under us: on again
+ 	// a poll's or quiz's answer: the program tuned stream 2 to its channel
+ 	// (each tune counts: the generation changes)
+diff --git a/support/snes/bsx_feed.cpp b/support/snes/bsx_feed.cpp
+index 4d3c4b9..43eba53 100644
+--- a/support/snes/bsx_feed.cpp
++++ b/support/snes/bsx_feed.cpp
+@@ -44,12 +44,16 @@ std::vector<uint8_t> BsxFeed::poll(const BsxCoreState &st, int s, uint64_t now_u
+ 
+ 	if (t.done) {
+ 		if (st.free[s] < SLOTS) return out;          // not all read yet
+-		if (!t.wait_until) { t.wait_until = now_us + GAP_US; return out; }
+-		if (now_us < t.wait_until) return out;
++		if (!t.wait_until) t.wait_until = now_us + GAP_US;
++		if (now_us < t.wait_until) {
++			if (t.ch != LIVE_CH) return out;
++			std::vector<uint8_t> next;
++			if (!src(t.ch, 0, next) || next == t.file) return out;   // a new one goes at once
++		}
+ 		t.done = false;
+ 		t.frames = 0;
+ 		t.wait_until = 0;
+-		t.n++;
++		if (t.ch != LIVE_CH) t.n++;
+ 	}
+ 	if (!t.frames) {
+ 		if (now_us < t.wait_until) return out;
+diff --git a/support/snes/bsx_feed.h b/support/snes/bsx_feed.h
+index edaf5cb..9bcd322 100644
+--- a/support/snes/bsx_feed.h
++++ b/support/snes/bsx_feed.h
+@@ -49,6 +49,10 @@ public:
+ 	// should not send new Packet Fragments (on the same Hardware Channel) for
+ 	// at least 1/60 seconds".
+ 	static const uint64_t GAP_US = 20000;
++	// The Zelda world's live channel (one file, new every 15 ms): a packet that
++	// is new goes as soon as the one before it has been read, so the game has one
++	// every frame; the same one again keeps the gap.
++	static const uint16_t LIVE_CH = 0x3F4F;
+ 	// a channel without files is tried again after this long
+ 	static const uint64_t RETRY_US = 1000000;
+ 
+-- 
+2.43.0
+

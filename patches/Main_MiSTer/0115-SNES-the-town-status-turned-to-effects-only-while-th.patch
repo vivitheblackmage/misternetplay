@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 29 Dec 2026 12:31:50 +0000
+Subject: [PATCH 115/115] SNES: the town status turned to effects only while
+ the radio plays carries the server's own music in bits 3-0, for the Zelda
+ pack
+---
+ support/snes/bsx.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index e34a3fa..a47d2fd 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -132,12 +132,14 @@ static bool radio_quiet;            // the radio plays: the town's own music is
+ // music set to sound effects only (byte 7 bits 5-4 = 1) and the town id
+ // changed (byte 1), so the BIOS reads it again; back as it was when the radio
+ // stops (the server's id again). The directory id (byte 2) stays.
++// Bits 3-0, which the BIOS does not read, say so to the Zelda pack: bit 3 set,
++// bits 1-0 the server's music (radio.s radio_town: Kakariko keeps its song).
+ static void quiet_town(std::vector<uint8_t> &out)
+ {
+ 	const size_t at = 10;               // the packet's header
+ 	if (out.size() < at + 8) return;
+ 	out[at + 1] ^= 0x80;
+-	out[at + 7] = (out[at + 7] & ~0x30) | 0x10;
++	out[at + 7] = (out[at + 7] & 0xC0) | 0x18 | ((out[at + 7] >> 4) & 3);
+ }
+ 
+ bool snes_bsx_radio_on() { return radio != nullptr; }
+-- 
+2.43.0
+

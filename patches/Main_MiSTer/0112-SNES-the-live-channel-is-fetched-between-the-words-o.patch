@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Fri, 18 Dec 2026 18:40:24 +0000
+Subject: [PATCH 112/114] SNES: the live channel is fetched between the words
+ over HTTP, so a server started anew gets its real-time channel back while
+ Link walks
+---
+ support/netplay/test/test_bsx_rt.cpp | 38 ++++++++++++++++++++++++++++
+ support/snes/bsx_net.cpp             |  5 ++++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/support/netplay/test/test_bsx_rt.cpp b/support/netplay/test/test_bsx_rt.cpp
+index 3654aaf..aea5b11 100644
+--- a/support/netplay/test/test_bsx_rt.cpp
++++ b/support/netplay/test/test_bsx_rt.cpp
+@@ -90,6 +90,7 @@ struct FakeServer {
+ 	bool gone = false;              // G to every U
+ 	bool drop = false;              // every datagram lost, both ways
+ 	int drop_pct = 0;               // this many in a hundred lost at random, both ways
++	std::atomic<int> http_ms{0};    // how long an HTTP answer takes
+ 	std::string token = "TOKEN-0123456789";
+ 	uint32_t taken = 0;
+ 	std::string packet = "NPW2\0";
+@@ -199,6 +200,7 @@ struct FakeServer {
+ 				}
+ 				else code = 404;
+ 			}
++			if (http_ms) std::this_thread::sleep_for(std::chrono::milliseconds(http_ms));
+ 			char head[160];
+ 			snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", code, b.size());
+ 			std::string out = head + b;
+@@ -539,6 +541,41 @@ static void test_anew(FakeServer &s)
+ 	check(s.heard.size() == base + 1 && s.heard[base].seq == 1002, "anew: numbered on from the session's count");
+ }
+ 
++// The server starts anew while Link walks: a word a frame, more than HTTP takes (40 ms each). The new
++// offer must still be fetched, and the live packet with it: else the words go one by one over HTTP
++// for good, ever later, and the others stand still.
++static void test_anew_walking(FakeServer &s)
++{
++	BsxNet net("127.0.0.1", PORT, "k", 200, "Ana");
++	Reader rd(net);
++	check(wait_for([&] { return net.rt_state() == BsxNet::RT_ON; }, 3000), "walking: real-time first");
++	std::atomic<bool> stop{false};
++	std::thread walk([&] {
++		for (unsigned i = 0; !stop; i++)
++		{
++			net.vote((uint16_t)(0x2500 + i % 256));
++			std::this_thread::sleep_for(std::chrono::microseconds(16639));
++		}
++	});
++	{
++		std::lock_guard<std::mutex> g(s.mtx);
++		s.token = "TOKEN-walkabout!";
++		s.taken = 0;
++		s.proven = false;
++		s.packet = "NPW2-walking";
++	}
++	s.http_ms = 40;
++	clk::time_point forgot = clk::now();
++	bool on = wait_for([&] { std::lock_guard<std::mutex> g(s.mtx); return s.proven && net.rt_state() == BsxNet::RT_ON; }, 5000);
++	printf("[bsx_rt] walking: %s after %.0f ms, %u words waiting\n", on ? "real-time again" : "still over HTTP", ms_since(forgot), net.rt_words_waiting());
++	check(on, "walking: real-time again after the server started anew");
++	check(wait_for([&] { return live_now(net) == "NPW2-walking"; }, 1000), "walking: the newest live packet");
++	check(wait_for([&] { return net.rt_words_waiting() < 10; }, 2000), "walking: no words left behind");
++	stop = true;
++	walk.join();
++	s.http_ms = 0;
++}
++
+ // The world through the real server: Ana's X from vote() to Bo's file(), in ms.
+ static std::vector<double> world_delays(const char *bin, uint16_t port, bool realtime)
+ {
+@@ -637,6 +674,7 @@ int main()
+ 	test_old_server(s);
+ 	test_realtime(s);
+ 	test_anew(s);
++	test_anew_walking(s);
+ 	const char *rt_srv = getenv("NP_RT_SERVER");
+ 	struct stat sb;
+ 	if (rt_srv && *rt_srv && !stat(rt_srv, &sb)) test_real_server(rt_srv);
+diff --git a/support/snes/bsx_net.cpp b/support/snes/bsx_net.cpp
+index 6c209c5..d1adacf 100644
+--- a/support/snes/bsx_net.cpp
++++ b/support/snes/bsx_net.cpp
+@@ -501,6 +501,11 @@ void BsxNet::run()
+ 			// taken, or refused as any answer is (too fast: the server counts it
+ 			// taken); by its own number, as a new offer may have come meanwhile
+ 			while (!rt_words.empty() && (int32_t)(rt_words.front().first - id) <= 0) rt_words.pop_front();
++			// the live channel is due: it first, then on with the words. A program can make
++			// words faster than HTTP takes them (a walking player: one a frame), and the
++			// answer also has the new offer after a G: without it they went this way for good
++			auto at = std::chrono::steady_clock::now();
++			if (live_lci && at >= next_live && at - live_asked < std::chrono::milliseconds(LIVE_IDLE_MS)) break;
+ 		}
+ 		// the live quiz's channel, again and again while it is read (not the
+ 		// real-time channel while its UDP is up: the server pushes it); with
+-- 
+2.43.0
+

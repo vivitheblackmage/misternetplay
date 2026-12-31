@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Fri, 25 Dec 2026 19:03:53 +0000
+Subject: [PATCH 114/114] T3: the server tests against the .NET server, which
+ v0.9 ships
+
+BSX_SERVER is the server repository's build (netplay-server-dotnet: scripts/publish.sh), and
+RT_SERVER the same, so that test_bsx_rt's real-server part runs too. That part spoke the world
+as it was before 2026-12-05: now "NPW4" on $3F4F (the fake server's packets are any bytes, on
+the same channel, which it matches from LIVE) and the place in two halves, the high one first.
+
+test_bsx_net waits until the server takes connections (up to 15 s) instead of 400 ms, and
+run_udp_test.sh starts the join once the server has the host's room open (its log's "opens it",
+up to 10 s): the .NET server takes a second or two to start, and its first answers longer. A
+join that first found no room got ahead of the host, and the GBA reload rounds
+(NP_GBA_RELOAD=join) then lost their race about one time in three, with the Go server too.
+They still may now and then: the second round's connect can be lost when an adapter is reset
+just after the other side's link has started over.
+---
+ support/netplay/test/Makefile         |  9 +++++----
+ support/netplay/test/run_udp_test.sh  |  7 +++++++
+ support/netplay/test/test_bsx_net.cpp | 21 +++++++++++++++++++--
+ support/netplay/test/test_bsx_rt.cpp  | 15 ++++++++++-----
+ 4 files changed, 41 insertions(+), 11 deletions(-)
+
+diff --git a/support/netplay/test/Makefile b/support/netplay/test/Makefile
+index 49e4068..90fb306 100644
+--- a/support/netplay/test/Makefile
++++ b/support/netplay/test/Makefile
+@@ -111,10 +111,11 @@ test_eth_link: test_eth_link.cpp ../eth_link.cpp ../eth_link.h ../netplay_sessio
+ test_bsx_feed: test_bsx_feed.cpp ../../snes/bsx_feed.cpp ../../snes/bsx_feed.h
+ 	$(CXX) $(CXXFLAGS) -o $@ test_bsx_feed.cpp ../../snes/bsx_feed.cpp
+ 
+-# the server's Satellaview broadcast (SPEC 16.5); BSX_SERVER: a netplay-server with GET /bsx
+-BSX_SERVER ?= $(abspath ../../../../server/build/netplay-server-linux-amd64)
+-# the .NET server (netplay-server-dotnet, published) for test_bsx_rt's real-server part (world=on); none: skipped
+-RT_SERVER ?=
++# the server's Satellaview broadcast (SPEC 16.5); BSX_SERVER: a netplay-server with GET /bsx, the
++# server repository's build (netplay-server-dotnet: scripts/publish.sh); none there: those parts skipped
++BSX_SERVER ?= $(abspath ../../../../netplay-server-dotnet/publish/netplay-server-linux-amd64)
++# the same server for test_bsx_rt's real-server part (world=on): the Zelda world over HTTP and UDP
++RT_SERVER ?= $(BSX_SERVER)
+ test_score: test_score.cpp ../score_logic.cpp ../score_logic.h ../http_req.cpp ../http_req.h $(BEAR)
+ 	$(CXX) $(CXXFLAGS) $(BEAR_INC) -o $@ test_score.cpp ../score_logic.cpp ../http_req.cpp $(BEAR) -lpthread
+ 
+diff --git a/support/netplay/test/run_udp_test.sh b/support/netplay/test/run_udp_test.sh
+index d055c87..ed3b17a 100755
+--- a/support/netplay/test/run_udp_test.sh
++++ b/support/netplay/test/run_udp_test.sh
+@@ -53,6 +53,13 @@ if [ -n "${NP_DECOY:-}" ]; then
+ 	dp=$!
+ fi
+ sleep 0.3
++# through a server the join starts once the server has the host's room open (at most 10 s; its
++# log says "opens it", for a game's room and an ao486 room alike), so that the join finds it at
++# its first ask, as it did with the Go server, which answered at once (the .NET server's first
++# answers take longer)
++if [ -n "${NP_SERVER_BIN:-}" ]; then
++	for i in $(seq 100); do grep -q " opens it" "$tmp/server.log" && break; sleep 0.1; done
++fi
+ ${NP_NEO_SPLIT_JOIN:+env NP_NEO_SPLIT=1} "$bin" join "$tmp/join" "$frames" > "$tmp/join.log" 2>&1 &
+ jp=$!
+ # NP_AO486_PLAYERS=3: a third MiSTer joins the ao486 room (through the server, SPEC.md 15.6)
+diff --git a/support/netplay/test/test_bsx_net.cpp b/support/netplay/test/test_bsx_net.cpp
+index 6309fbd..71d14b5 100644
+--- a/support/netplay/test/test_bsx_net.cpp
++++ b/support/netplay/test/test_bsx_net.cpp
+@@ -103,6 +103,23 @@ static int run_server(const char *bin, const std::string &ini, const char *extra
+ 	return pid;
+ }
+ 
++// until the server takes connections on its port: the .NET server takes a second or two to
++// start, more on a busy machine (a fixed 400 ms lost that race)
++static bool server_up(uint16_t port)
++{
++	return wait_for([&] {
++		int c = socket(AF_INET, SOCK_STREAM, 0);
++		if (c < 0) return false;
++		sockaddr_in a{};
++		a.sin_family = AF_INET;
++		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++		a.sin_port = htons(port);
++		bool up = !connect(c, (sockaddr *)&a, sizeof(a));
++		close(c);
++		return up;
++	}, 15000);
++}
++
+ static void test_server(const char *bin)
+ {
+ 	char tmpl[] = "/tmp/test_bsx_net.XXXXXX";
+@@ -119,7 +136,7 @@ static void test_server(const char *bin)
+ 		return;
+ 	}
+ 	pid_t srv = run_server(bin, ini, nullptr, nullptr);
+-	std::this_thread::sleep_for(std::chrono::milliseconds(400));
++	check(server_up(47871), "server: up");
+ 
+ 	{
+ 		BsxNet net("127.0.0.1", 47871, "test key", 150);
+@@ -193,7 +210,7 @@ static void test_server_big(const char *bin)
+ 		for (int n = 0; n < c.packets; n++, count++)
+ 			std::ofstream(sat + "/BSX" + c.lci + "-" + std::to_string(n) + ".bin", std::ios::binary) << std::string(32778, (char)n);
+ 	pid_t srv = run_server(bin, ini, nullptr, nullptr);
+-	std::this_thread::sleep_for(std::chrono::milliseconds(400));
++	check(server_up(18760), "server big: up");
+ 	{
+ 		BsxNet net("127.0.0.1", 18760, "test key", 150);
+ 		check(wait_for([&] { return net.version() != 0; }, 10000), "server big: a broadcast of 5.2 MB arrives");
+diff --git a/support/netplay/test/test_bsx_rt.cpp b/support/netplay/test/test_bsx_rt.cpp
+index aea5b11..8f621e8 100644
+--- a/support/netplay/test/test_bsx_rt.cpp
++++ b/support/netplay/test/test_bsx_rt.cpp
+@@ -79,7 +79,8 @@ static std::string body(uint32_t version, const std::vector<std::pair<uint32_t,
+ 	return b;
+ }
+ 
+-static const uint16_t PORT = 18560, LIVE = 0x3F4E, FIRST = 0x2400, LAST = 0x27FF;
++// LIVE: the world's live channel, "NPW4" from the real server (the fake one's packets are any bytes)
++static const uint16_t PORT = 18560, LIVE = 0x3F4F, FIRST = 0x2400, LAST = 0x27FF;
+ 
+ // A word the server heard: its sequence in the session (0: a plain answer), the channel, and how.
+ struct Heard { uint32_t seq; uint16_t ch; bool udp; clk::time_point at; };
+@@ -186,7 +187,7 @@ struct FakeServer {
+ 					else heard.push_back({0, (uint16_t)ch, false, clk::now()});
+ 					b = "ok\n";
+ 				}
+-				else if (line.find("GET /bsx/ch?") == 0 && line.find("lci=16206&") != std::string::npos)
++				else if (line.find("GET /bsx/ch?") == 0 && line.find("lci=" + std::to_string(LIVE) + "&") != std::string::npos)
+ 				{
+ 					live_asks++;
+ 					std::vector<std::pair<uint32_t, std::string>> files = {{bsx_file_key(LIVE, 0), packet}};
+@@ -608,12 +609,16 @@ static std::vector<double> world_delays(const char *bin, uint16_t port, bool rea
+ 		BsxNet ana("127.0.0.1", port, "k", 30000, "Ana"), bo("127.0.0.1", port, "k", 30000, "Bo");
+ 		Reader ra(ana), rb(bo);
+ 		check(wait_for([&] { return ana.version() != 0 && bo.version() != 0; }, 10000), "world: both have the broadcast");
+-		// both in the world as the pack starts: place, X, Y and pose (kinds 2, 0, 1, 3)
++		// both in the world as the pack starts: the place in two halves, the high
++		// one first with bit 7 (Kakariko, overworld area $18), then X, Y and pose
++		// (kinds 2, 2, 0, 1, 3)
+ 		for (BsxNet *n : {&ana, &bo})
+-			for (uint16_t w : {0x2684, 0x2400, 0x2510, 0x2701}) n->vote(w);
++			for (uint16_t w : {0x2680, 0x2618, 0x2400, 0x2510, 0x2701}) n->vote(w);
++		// "NPW4": the number of players at 4, then from 7 seven bytes a player (id,
++		// place, X/4, Y/4, pose, flags): Ana is the only other one, X/4 at 10
+ 		auto x_seen = [&](uint8_t x) {
+ 			std::string p = live_now(bo);
+-			return p.size() >= 10 && !p.compare(0, 4, "NPW2") && p[4] >= 1 && (uint8_t)p[7] == x;
++			return p.size() >= 14 && !p.compare(0, 4, "NPW4") && p[4] >= 1 && (uint8_t)p[10] == x;
+ 		};
+ 		check(wait_for([&] { return x_seen(0); }, 3000), "world: Bo sees Ana");
+ 		if (realtime) check(wait_for([&] { return ana.rt_state() == BsxNet::RT_ON && bo.rt_state() == BsxNet::RT_ON; }, 3000), "world: both on over UDP");
+-- 
+2.43.0
+

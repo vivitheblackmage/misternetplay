@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Tue, 08 Dec 2026 18:30:12 +0000
+Subject: [PATCH 16/18] snes_sim: a byte written to the SDRAM is din's low byte
+ at odd addresses too (as sdram.sv)
+---
+ sim/snes_sim.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sim/snes_sim.cpp b/sim/snes_sim.cpp
+index c8e7024..8e31f24 100644
+--- a/sim/snes_sim.cpp
++++ b/sim/snes_sim.cpp
+@@ -202,7 +202,7 @@ struct Machine {
+ 			if (lost_writes++ < 5) printf("sdram: write to %06x lost (a read in the same clock), %lu so far\n", ra, lost_writes);
+ 		} else if (r_we) {
+ 			if (r_word) { sdram[ra & ~1u] = r_d & 0xff; sdram[ra | 1] = r_d >> 8; }
+-			else sdram[ra] = (ra & 1) ? (r_d >> 8) : (r_d & 0xff);
++			else sdram[ra] = r_d & 0xff;   // (sdram.sv: a byte write takes din's low byte, at either address)
+ 		}
+ 		if (r_oe) {
+ 			if (romhist_on) romhist[ra]++;
+-- 
+2.43.0
+

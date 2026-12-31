@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: netplay <netplay@localhost>
+Date: Thu, 17 Dec 2026 20:09:56 +0000
+Subject: [PATCH 111/114] BS-X: a fast channel on either stream gets frames
+ without the pace
+
+The Zelda BIOS reads its live channel $3F4F on stream 1 and sends its words on
+stream 2, each keeping its channel, so a word may go up every frame while a
+packet comes down every frame. Stream 1 had the broadcast's pace of 200 frames
+a second: a packet of the world (3-10 frames) then came at most 20-60 times a
+second. Channels $3000-$3FFE are programs' fast channels on either stream; the
+BIOS's own channels and downloads are below $3000, so their pace is kept.
+---
+ support/snes/bsx.cpp | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/support/snes/bsx.cpp b/support/snes/bsx.cpp
+index b956ce3..af60e91 100644
+--- a/support/snes/bsx.cpp
++++ b/support/snes/bsx.cpp
+@@ -521,11 +521,13 @@ void snes_bsx_poll()
+ 		budget[s] += add;
+ 		if (budget[s] > 16) budget[s] = 16;
+ 		int allow = (int)budget[s];
+-		// a running program's fast channels: stream 2 on $3000-$3FFE gets
+-		// frames as fast as it reads (the pace only matters before a program
+-		// starts; the BIOS uses stream 1). $3000-$3EFF: pictures fetched from
+-		// the server (BsxNet::want), $3F00-$3FFE: fixed tests
+-		bool fast = s == 1 && st.ch[1] >= 0x3000 && st.ch[1] <= 0x3FFE;
++		// a running program's fast channels: either stream on $3000-$3FFE
++		// gets frames as fast as it reads (the pace only matters before a
++		// program starts, and the BIOS's own channels are below $3000; the
++		// Zelda BIOS reads its live channel $3F4F on stream 1 and sends on
++		// stream 2). $3000-$3EFF: pictures fetched from the server
++		// (BsxNet::want), $3F00-$3FFE: fixed tests and live channels
++		bool fast = st.ch[s] >= 0x3000 && st.ch[s] <= 0x3FFE;
+ 		if (fast) allow = BsxFeed::SLOTS;
+ 		if (allow <= 0) continue;
+ 		std::vector<uint8_t> b = feed->poll(st, s, now, allow);
+-- 
+2.43.0
+
